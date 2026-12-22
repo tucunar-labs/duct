@@ -113,9 +113,13 @@ func (e *execSpec) caller(opt Options, s Spec) func(context.Context, []arrow.Arr
 		defer cancel()
 		n := args[0].Len()
 		in := e.encode(args, n)
-		cmd := exec.CommandContext(ctx, e.Command[0], e.Command[1:]...) //nolint:gosec // argv from the project's own functions/*.toml
+		argv, env, err := opt.sandboxed(e.Command, false)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", e.Command[0], err)
+		}
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // argv from the project's own functions/*.toml
 		cmd.Dir = opt.Root
-		cmd.Env = SafeEnv(nil)
+		cmd.Env = env
 		cmd.Stdin = bytes.NewReader(in)
 		var out, errb bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errb

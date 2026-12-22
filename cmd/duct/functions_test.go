@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/alonsoburon/duct/core/contract/v1/sandbox"
 )
 
 // pythonEnv points DUCT_PYTHON at the workspace venv of python/ (duct, pyarrow,
@@ -203,5 +205,27 @@ func TestE2EServeFunctionsAdminOnly(t *testing.T) {
 	defer func() { _ = c.Close(context.Background()) }()
 	if rows, err := pgRows(t, c, "SELECT inc(1)"); err == nil {
 		t.Errorf("pg must not run user functions, got %v", rows)
+	}
+}
+
+func TestE2EExecFunctionSandbox(t *testing.T) {
+	t.Parallel()
+	if _, err := sandbox.Available(); err != nil {
+		t.Skip("bubblewrap not usable here: ", err)
+	}
+	root := newProject(t)
+	cfg, err := os.ReadFile(filepath.Join(root, "duct.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "duct.toml"), string(cfg)+"\n[sandbox]\nudf = \"bwrap\"\n")
+	writeFile(t, filepath.Join(root, ".env"), "SECRET=topsecret\n")
+	writeFile(t, filepath.Join(root, "data.txt"), "hello")
+	writeFile(t, filepath.Join(root, "functions", "up.toml"), "command = [\"tr\", \"a-z\", \"A-Z\"]\nargs = [\"VARCHAR\"]\nreturns = \"VARCHAR\"\n")
+	writeFile(t, filepath.Join(root, "functions", "probe.toml"),
+		"command = [\"sh\", \"-c\", '''while IFS= read -r _; do if c=$(cat .env 2>/dev/null); then e=$(printf '%s' \"$c\" | wc -c | tr -d ' '); else e=ERR; fi; printf 'duct=%s|lake=%s|env=%s|data=%s\\n' \"$(ls -A .duct 2>/dev/null)\" \"$(ls -A lake 2>/dev/null)\" \"$e\" \"$(cat data.txt 2>/dev/null)\"; done''']\nargs = [\"BIGINT\"]\nreturns = \"VARCHAR\"\n")
+	got := queryCSV(t, root, "SELECT up('hi') AS u, probe(1) AS p")
+	if got != "u,p\nHI,duct=|lake=|env=0|data=hello" && got != "u,p\nHI,duct=|lake=|env=ERR|data=hello" {
+		t.Fatalf("exec sandbox query = %q", got)
 	}
 }

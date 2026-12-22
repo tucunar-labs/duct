@@ -45,7 +45,7 @@ func discoverPython(ctx context.Context, opt Options) ([]Spec, error) {
 	argv := append(append([]string{}, opt.Python...), "-m", "duct.registry", "--json", "--load", filepath.Join(opt.Root, DirName))
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	argv, env, err := opt.sandboxed(argv)
+	argv, env, err := opt.sandboxed(argv, true)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ type pyWorker struct {
 
 func startWorker(ctx context.Context, opt Options) (*pyWorker, error) {
 	argv := append(append([]string{}, opt.Python...), "-m", "duct.udf.worker", "--load", filepath.Join(opt.Root, DirName))
-	argv, env, err := opt.sandboxed(argv)
+	argv, env, err := opt.sandboxed(argv, true)
 	if err != nil {
 		return nil, err
 	}
@@ -412,18 +412,20 @@ func decodeTable(body []byte) ([]arrow.RecordBatch, error) {
 
 var sandboxWarned sync.Once
 
-// sandboxed returns the command line and environment of a Python process of the project: wrapped in bubblewrap
-// when Options.Sandbox asks for it (the project read-only minus its secrets, see sandbox.ProjectHide).
-func (o Options) sandboxed(argv []string) ([]string, []string, error) {
+// sandboxed returns the command line and environment of a UDF child process
+// (a Python worker when python is true, or an executable from functions/*.toml):
+// wrapped in bubblewrap when Options.Sandbox asks for it (the project
+// read-only minus its secrets, see sandbox.ProjectHide).
+func (o Options) sandboxed(argv []string, python bool) ([]string, []string, error) {
 	env := SafeEnv(o.ExtraEnv)
 	if o.Sandbox != sandbox.Bwrap {
 		return argv, env, nil
 	}
-	wrapped, err := o.wrap(argv)
+	wrapped, err := o.wrap(argv, python)
 	if err != nil {
 		if o.SandboxAuto {
 			sandboxWarned.Do(func() {
-				slog.Warn("udf: Python workers run without the sandbox (sandbox = auto): " + err.Error())
+				slog.Warn("udf: UDF processes run without the sandbox (sandbox = auto): " + err.Error())
 			})
 			return argv, env, nil
 		}
@@ -432,19 +434,25 @@ func (o Options) sandboxed(argv []string) ([]string, []string, error) {
 	return wrapped, sandbox.Env(env), nil
 }
 
-func (o Options) wrap(argv []string) ([]string, error) {
+func (o Options) wrap(argv []string, python bool) ([]string, error) {
 	bw, err := sandbox.Available()
 	if err != nil {
 		return nil, err
 	}
-	if b := filepath.Base(argv[0]); b == "uv" || b == "uvx" {
-		return nil, errors.New("`uv run` cannot run inside the sandbox: set [python] command to a direct interpreter (a venv's bin/python), or [sandbox] udf = \"none\"")
+	if python {
+		if b := filepath.Base(argv[0]); b == "uv" || b == "uvx" {
+			return nil, errors.New("`uv run` cannot run inside the sandbox: set [python] command to a direct interpreter (a venv's bin/python), or [sandbox] udf = \"none\"")
+		}
 	}
-	py := argv[0]
-	if strings.Contains(py, "/") && !filepath.IsAbs(py) {
-		py = filepath.Join(o.Root, py)
-		argv = append([]string{py}, argv[1:]...)
+	cmd0 := argv[0]
+	if strings.Contains(cmd0, "/") && !filepath.IsAbs(cmd0) {
+		cmd0 = filepath.Join(o.Root, cmd0)
+		argv = append([]string{cmd0}, argv[1:]...)
 	}
-	return sandbox.Argv(sandbox.Spec{Bwrap: bw, Python: py, Root: o.Root, ProjectRO: true,
-		Hide: sandbox.ProjectHide(o.Root, o.SandboxHide...), Chdir: o.Root}, argv)
+	sp := sandbox.Spec{Bwrap: bw, Root: o.Root, ProjectRO: true,
+		Hide: sandbox.ProjectHide(o.Root, o.SandboxHide...), Chdir: o.Root}
+	if python {
+		sp.Python = cmd0
+	}
+	return sandbox.Argv(sp, argv)
 }

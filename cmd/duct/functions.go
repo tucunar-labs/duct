@@ -20,8 +20,8 @@ var errEngine = errors.New("engine")
 
 func udfOptions(p *project.Project) udf.Options {
 	opt := udf.Options{Root: p.Root, Python: p.PythonCommand(), Workers: p.Config.Python.Workers, SandboxHide: p.SandboxHide()}
-	// Python workers run inside bubblewrap (ADR 0005); an unusable explicit "bwrap" is left in force so that the
-	// first worker fails closed with the reason instead of running unisolated.
+	// UDF workers and executables run inside bubblewrap (ADR 0005); an unusable explicit "bwrap" is left in force so that
+	// the first call/worker fails closed with the reason instead of running unisolated.
 	mode, auto, err := sandboxMode(p, project.SandboxUDF)
 	if err != nil {
 		mode = sandbox.Bwrap

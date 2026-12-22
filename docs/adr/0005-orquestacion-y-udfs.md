@@ -124,4 +124,4 @@ Estado: aceptada (2026-10-03)
   escribible opcional (`params.writable`) y red compartida para `DUCT_URL`. `[sandbox] mode|jobs|udf|shell` en `duct.toml`; `shell` es opt-in; `sandbox: false|true` por tarea; sin bwrap,
   `auto` avisa y corre sin aislar, `bwrap` falla; `uv run` no cabe (intérprete directo en `[python] command`). Una tarea `notebook` solo arranca si ningún autor de otro rol modificó el
   notebook después de la última revisión de la identidad del job (`duct notebook approve`); si no, falla sin ejecutar nada. Evidencia: `TestJobSandbox`, `TestNotebookJobGuard`,
-  `TestPythonSandboxed*` (core/udf). UDFs ejecutables (`functions/*.toml`) siguen sin bubblewrap.
+  `TestPythonSandboxed*` (core/udf). Desde 2026-12-22, las UDFs ejecutables (`functions/*.toml`) también corren en bubblewrap con la misma política (`[sandbox] udf`, proyecto de solo lectura sin secretos, sin binds de venv Python; evidencia: `TestExecSandboxed*`, `TestE2EExecFunctionSandbox`).

@@ -288,8 +288,13 @@ Pendientes conocidos para v0.2:
       `duct notebook approve`); tareas `python`/`notebook` de jobs, workers de UDF Python y el protocolo `notebook` en bubblewrap (`[sandbox] mode|jobs|udf|shell|notebooks`,
       `shell` opt-in, `sandbox:`/`writable:` por tarea). Evidencia: `TestNotebooksAuthorTrust`, `TestNotebookJobGuard`, `TestJobSandbox`,
       `core/contract/v1/sandbox`, `TestPythonSandboxed*`. La CLI `duct notebook` queda sin sandbox a propósito (ADR 0006).
-- [ ] Notebooks, residuales (2026-12-22): UDFs ejecutables (`functions/*.toml`) sin bubblewrap;
-      UDF/notebooks conservan la red (proxy de consultas por socket Unix). Cerrado: la regla de autores ahora compara permisos efectivos
+- [ ] Notebooks, residuales (2026-12-22): UDF/notebooks conservan la red (proxy de consultas por socket Unix).
+      Cerrado (2026-12-22): UDFs ejecutables (`functions/*.toml`) corren ahora en bubblewrap con la misma política
+      `[sandbox] udf` que los workers Python (`opt.sandboxed(e.Command, false)`: proyecto de solo lectura sin `.duct/`,
+      lake local, `duct.toml`, `.git` ni `.env*`, sin binds de venv Python, reenvío de `Options.ExtraEnv` y sin `DUCT_*`/`AWS_*`;
+      rutas relativas dentro del proyecto se resuelven respecto a `opt.Root`). Evidencia: `core/udf`
+      (`TestExecSandboxedIsolation`, `TestExecSandboxedTSVJSONTimeoutAndEscape`), `cmd/duct` (`TestE2EExecFunctionSandbox`).
+      Cerrado: la regla de autores ahora compara permisos efectivos
       (`duct_grants`, `duct_row_filters`, `duct_masks`, con `duct_admin` como tope; contención conservadora por igualdad normalizada).
       Evidencia: `TestRolePermsContains`, `TestEvaluateAuthorsPermissionLattice`, `TestNotebooksAuthorTrust`,
       `TestNotebooksSandboxWriteIsAttributed`, `TestNotebookJobGuard`.
