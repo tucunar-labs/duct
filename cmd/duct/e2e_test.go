@@ -100,7 +100,7 @@ func TestE2ELocalLake(t *testing.T) {
 	mustDuct(t, "query", "DELETE FROM events WHERE kind = 'z' AND id < 500")
 	time.Sleep(1100 * time.Millisecond)
 	gcOut := mustDuct(t, "gc", "--keep-snapshots", "1s")
-	for _, want := range []string{"flush inlined data", "merge adjacent files", "expire snapshots", "cleanup old files", "wal checkpoint", "busy=0", "gc done"} {
+	for _, want := range []string{"flush inlined data", "rewrite data files", "merge adjacent files", "expire snapshots", "cleanup old files", "wal checkpoint", "busy=0", "gc done"} {
 		if !strings.Contains(gcOut, want) {
 			t.Errorf("gc output lacks %q:\n%s", want, gcOut)
 		}
@@ -111,6 +111,63 @@ func TestE2ELocalLake(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(root, ".duct/catalog.sqlite-wal")); err == nil && fi.Size() != 0 {
 		t.Errorf("catalog WAL not truncated: %d bytes", fi.Size())
+	}
+}
+
+func TestE2EGCRewriteDataFiles(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "gc-rewrite")
+	mustDuct(t, "init", root)
+	q := func(sql string) string {
+		return mustDuct(t, "query", "--project", root, "--format", "csv", sql)
+	}
+
+	// t1: 1 data file, 60% deleted (below default 0.95, above 0.5).
+	q("CREATE TABLE t1 (id INTEGER, kind VARCHAR)")
+	q("INSERT INTO t1 SELECT i, 'k' || (i % 10) FROM range(2000) r(i)")
+	q("DELETE FROM t1 WHERE id < 1200")
+
+	// t2: 2 data files, 50% deleted in each.
+	q("CREATE TABLE t2 (id INTEGER, kind VARCHAR)")
+	q("INSERT INTO t2 SELECT i, 'a' FROM range(2000) r(i)")
+	q("INSERT INTO t2 SELECT i + 2000, 'b' FROM range(2000) r(i)")
+	q("DELETE FROM t2 WHERE id % 2 = 0")
+
+	// Invalid thresholds fail before mutating the lake.
+	for _, bad := range []string{"-0.1", "1.5"} {
+		if _, errs, code := duct(t, "gc", "--project", root, "--delete-threshold", bad); code == 0 || !strings.Contains(errs, "between 0 and 1") {
+			t.Errorf("gc --delete-threshold %s: code=%d err=%q", bad, code, errs)
+		}
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+	// Default threshold (0.95) leaves files with 50-60% deletes alone.
+	gcDefault := mustDuct(t, "gc", "--project", root, "--keep-snapshots", "1s")
+	if !strings.Contains(gcDefault, "0 -> 0 files (threshold 0.95)") {
+		t.Errorf("default gc output:\n%s", gcDefault)
+	}
+	if got := strings.TrimSpace(q("SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NULL")); !strings.HasSuffix(got, "\n3") {
+		t.Fatalf("expected 3 active delete files before rewrite, got %q", got)
+	}
+
+	// Threshold 0.5 rewrites all 3 files into 2 clean files and clears delete files.
+	gcRewrite := mustDuct(t, "gc", "--project", root, "--keep-snapshots", "1s", "--delete-threshold", "0.5")
+	if !strings.Contains(gcRewrite, "3 -> 2 files (threshold 0.5)") {
+		t.Errorf("rewrite gc output:\n%s", gcRewrite)
+	}
+	if got := strings.TrimSpace(q("SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NULL")); !strings.HasSuffix(got, "\n0") {
+		t.Fatalf("expected 0 active delete files after rewrite, got %q", got)
+	}
+	if got := strings.TrimSpace(q("SELECT count(*) FROM t1")); !strings.HasSuffix(got, "\n800") {
+		t.Errorf("t1 rows after rewrite: %q", got)
+	}
+	if got := strings.TrimSpace(q("SELECT count(*) FROM t2")); !strings.HasSuffix(got, "\n2000") {
+		t.Errorf("t2 rows after rewrite: %q", got)
+	}
+
+	// Second run is a no-op.
+	gcAgain := mustDuct(t, "gc", "--project", root, "--delete-threshold", "0.5")
+	if !strings.Contains(gcAgain, "0 -> 0 files (threshold 0.5)") {
+		t.Errorf("second gc output:\n%s", gcAgain)
 	}
 }
 

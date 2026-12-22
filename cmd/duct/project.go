@@ -269,6 +269,7 @@ func cmdMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) er
 func cmdGC(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, dir := newFlags("gc", stderr)
 	keep := fs.Duration("keep-snapshots", project.DefaultKeepSnapshots, "keep snapshots newer than this (time travel window)")
+	delThresh := fs.Float64("delete-threshold", project.DefaultDeleteThreshold, "rewrite data files with at least this fraction of deleted rows (0..1)")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -282,7 +283,7 @@ func cmdGC(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() { _ = eng.Close() }()
 	start := time.Now()
-	steps, err := p.GC(ctx, eng, project.GCOptions{KeepSnapshots: *keep})
+	steps, err := p.GC(ctx, eng, project.GCOptions{KeepSnapshots: *keep, DeleteThreshold: delThresh})
 	for _, s := range steps {
 		_, _ = fmt.Fprintf(stdout, "%-22s %s\n", s.Name, s.Detail)
 	}
