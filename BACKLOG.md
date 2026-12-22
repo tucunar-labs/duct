@@ -51,8 +51,9 @@ Hecho = los cinco pasos corren en `examples/demo/` como test e2e en CI.
       rechaza NFS/SMB/sshfs y carpetas sincronizadas (`--force`). Evidencia: tests `core/project`.
 - [x] `duct query "SQL"` (`--format table|csv|json`, `--locked`). Evidencia: e2e.
 - [x] Tablas `duct_*` en `.duct/duct.sqlite` + `duct migrate` idempotente. Evidencia: e2e.
-- [x] `duct gc`: flush de inlining, merge, expire, cleanup, huérfanos, checkpoint WAL.
-      Evidencia: e2e (datos intactos). Falta: `ducklake_rewrite_data_files` para archivos con deletes.
+- [x] `duct gc`: flush de inlining, `ducklake_rewrite_data_files` (en `InTx`, `--delete-threshold`, por defecto `0.95`),
+      merge, expire, cleanup, huérfanos, checkpoint WAL. Evidencia: `TestGCValidation`,
+      `TestGCOptionsOrderAndRewriteStats`, `TestE2ELocalLake`, `TestE2EGCRewriteDataFiles`.
 
 ## M2 — Ingesta
 
