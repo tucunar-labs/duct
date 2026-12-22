@@ -58,12 +58,25 @@
             "items": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["field", "op"],
+              "required": ["op"],
               "properties": {
-                "field": {"type": "string"},
+                "field": {"type": "string", "minLength": 1},
+                "metric": {"type": "string", "minLength": 1, "description": "filter groups by a metric value (HAVING); set field or metric, never both; like/not_like do not apply"},
                 "op": {"enum": ["=", "!=", "<", "<=", ">", ">=", "in", "not_in", "like", "not_like", "between", "is_null", "is_not_null"]},
                 "value": {}
-              }
+              },
+              "allOf": [
+                {
+                  "oneOf": [
+                    {"required": ["field"]},
+                    {"required": ["metric"]}
+                  ]
+                },
+                {
+                  "if": {"required": ["metric"]},
+                  "then": {"properties": {"op": {"not": {"enum": ["like", "not_like"]}}}}
+                }
+              ]
             }
           },
           "layout": {

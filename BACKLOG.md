@@ -266,8 +266,11 @@ Pendientes conocidos para v0.2:
       `TestSemanticDerivedHavingAndPreaggregates`, `TestServeSemanticHotReload`.
 - [x] Jobs (2026-10-07, ADR 0005): recarga en caliente de `jobs/`, `[jobs] history_retention`, `catchup`.
       Evidencia: `TestJobsHotReload`, `TestJobsCatchup`, `TestJobsHistoryRetention`.
-- [ ] Semántica: preagregados incrementales (hoy reconstrucción completa por rol), dashboards YAML con
-      filtros de métrica, `refresh` por horario.
+- [ ] Semántica: preagregados incrementales (hoy reconstrucción completa por rol), `refresh` por horario.
+      Cerrado (2026-12-22): dashboards YAML con filtros de métrica (`where: [{metric, op, value}]`, HAVING,
+      mutuamente excluyente con `field` y sin `like`/`not_like` en `core/dashboards` y `specs/dashboard.schema.json`;
+      reenviado a `SemanticFilter.Metric` y validado en `duct dashboard lint`). Evidencia: `core/dashboards`
+      (`TestParseErrors`, `TestRequest`, `TestSchema`), `cmd/duct` (`TestDashboardLint`, `TestE2EDashboards`).
 - [x] Alertas (2026-12-22, ADR 0009): relojes de `FOR`/`RESOLVE_FOR` persistidos (migración 15
       `alerts_v3`: `duct.duct_alert_pending` y `duct.duct_alert_state.clearing_since_us`) y silencios
       por severidad y etiquetas (`duct alerts silence [<regla>] [--severity S] [--label k=v ...]`).

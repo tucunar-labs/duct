@@ -86,6 +86,11 @@ func TestParseErrors(t *testing.T) {
 		"limit":         {"title: x\ncharts: [{id: a, type: kpi, measures: [m], limit: 99999}]", "limit must be"},
 		"grant bad":     {"title: x\ngrants: [Bad-Role]\ncharts: [{id: a, type: kpi, measures: [m]}]", "grants[0]"},
 		"grant dup":     {"title: x\ngrants: [analyst, analyst]\ncharts: [{id: a, type: kpi, measures: [m]}]", "duplicate role"},
+		"where empty":   {"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{op: '='}]}]", "where needs field or metric"},
+		"where both":    {"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{field: f, metric: m, op: '=', value: 1}]}]", "not both"},
+		"where no op":   {"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{metric: m}]}]", "where needs op"},
+		"where m like":  {"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{metric: m, op: like, value: '%'}]}]", "only applies to fields"},
+		"where m nlike": {"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{metric: m, op: NOT_LIKE, value: '%'}]}]", "only applies to fields"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))
@@ -182,6 +187,20 @@ func TestRequest(t *testing.T) {
 	if r, err := d.ValuesRequest(sel); err != nil || r.Measures[0] != "ingresos" || r.Dims[0] != "region" {
 		t.Errorf("values: %+v %v", r, err)
 	}
+	// Static metric filter (HAVING) is forwarded in SemanticRequest.Filters alongside field filters.
+	havingDash := mustParse(t, "title: H\ncharts: [{id: h, type: bar, dims: [region], measures: [units], where: [{field: status, op: '=', value: paid}, {metric: revenue, op: '>', value: 300}]}]\n")
+	hc, _ := havingDash.Chart("h")
+	hr, err := havingDash.Request(hc, State{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantH := []contract.SemanticFilter{
+		{Field: "status", Op: "=", Value: "paid"},
+		{Metric: "revenue", Op: ">", Value: 300},
+	}
+	if !reflect.DeepEqual(hr.Filters, wantH) {
+		t.Errorf("having filters:\n got %+v\nwant %+v", hr.Filters, wantH)
+	}
 }
 
 func TestCheck(t *testing.T) {
@@ -266,10 +285,18 @@ func TestSchema(t *testing.T) {
 	if err := validate("title: x\ngrants: [analyst, finance]\ncharts: [{id: a, type: kpi, measures: [m]}]\n"); err != nil {
 		t.Errorf("valid grants rejected by the schema: %v", err)
 	}
+	if err := validate("title: x\ncharts: [{id: a, type: bar, dims: [r], measures: [u], where: [{metric: m, op: '>', value: 10}, {field: f, op: like, value: 'a%'}]}]\n"); err != nil {
+		t.Errorf("valid where rejected by the schema: %v", err)
+	}
 	for _, bad := range []string{
 		"title: x\ncharts: [{id: a, type: kpi, measures: [m], options: {formatter: f}}]",
 		"title: x\ncharts: [{id: a, type: radar, measures: [m]}]",
 		"title: x\ngrants: [Bad-Role]\ncharts: [{id: a, type: kpi, measures: [m]}]",
+		"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{op: '='}]}]",
+		"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{field: f, metric: m, op: '=', value: 1}]}]",
+		"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{field: f, metric: m, op: like, value: '%'}]}]",
+		"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{metric: m, op: like, value: '%'}]}]",
+		"title: x\ncharts: [{id: a, type: kpi, measures: [m], where: [{metric: m, op: not_like, value: '%'}]}]",
 		"charts: []",
 	} {
 		if validate(bad) == nil {

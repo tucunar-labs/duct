@@ -26,6 +26,7 @@ charts:
   - {id: por_estado, title: Ingresos por estado, type: pie, dims: [status], measures: [revenue], layout: {x: 7, y: 0, w: 5, h: 4}}
   - {id: total, title: Ingresos, type: kpi, measures: [revenue], layout: {w: 3, h: 2}, options: {format: integer, prefix: "$"}}
   - {id: detalle, title: Detalle, type: table, dims: [region, status], measures: [revenue, units], layout: {w: 9, h: 2}}
+  - {id: grandes, title: Regiones grandes, type: bar, dims: [region], measures: [units], where: [{metric: revenue, op: ">", value: 300}], layout: {w: 6, h: 2}}
 `
 
 func TestDashboardLint(t *testing.T) {
@@ -36,7 +37,7 @@ func TestDashboardLint(t *testing.T) {
 	if !strings.Contains(out, "1 dashboards checked, 0 with errors") {
 		t.Errorf("lint: %q", out)
 	}
-	if out := mustDuct(t, "dashboard", "list", "--project", root); !strings.Contains(out, "tienda\tTienda\t4 charts") {
+	if out := mustDuct(t, "dashboard", "list", "--project", root); !strings.Contains(out, "tienda\tTienda\t5 charts") {
 		t.Errorf("list: %q", out)
 	}
 	writeFile(t, filepath.Join(root, "dashboards", "jefes.yaml"), "title: Jefes\ngrants: [jefes, exec]\ncharts: [{id: total, type: kpi, measures: [revenue]}]\n")
@@ -53,11 +54,12 @@ charts:
 `)
 	writeFile(t, filepath.Join(root, "dashboards", "feo.yaml"), "title: Feo\ncharts: [{id: a, type: radar, measures: [revenue]}]\n")
 	writeFile(t, filepath.Join(root, "dashboards", "perm.yaml"), "title: Perm\ngrants: [Bad-Role, jefes, jefes]\ncharts: [{id: a, type: kpi, measures: [revenue]}]\n")
+	writeFile(t, filepath.Join(root, "dashboards", "having_bad.yaml"), "title: Having Bad\ncharts: [{id: a, type: bar, dims: [region], measures: [units], where: [{metric: nope, op: '>', value: 1}]}]\n")
 	out, errs, code := duct(t, "dashboard", "lint", "--project", root)
 	if code != 1 {
 		t.Fatalf("code %d\n%s%s", code, out, errs)
 	}
-	for _, want := range []string{`unknown measure "nope"`, `chart "b" with filter "qty"`, `type "radar"`, `grants[0]`, `duplicate role "jefes"`, "5 dashboards checked, 3 with errors"} {
+	for _, want := range []string{`unknown measure "nope"`, `chart "b" with filter "qty"`, `type "radar"`, `grants[0]`, `duplicate role "jefes"`, `unknown metric "nope"`, "6 dashboards checked, 4 with errors"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("lint output lacks %q:\n%s", want, out)
 		}
@@ -224,6 +226,10 @@ func TestE2EDashboards(t *testing.T) {
 	if r := rows(got["detalle"]); !strings.Contains(r, `["CL","paid",150,8]`) || !strings.Contains(r, `["CL","void",300,7]`) {
 		t.Errorf("jefa detalle: %s", r)
 	}
+	// Metric filter (HAVING) on a metric not listed in measures: CL has revenue 450 (15 units), AR 200.
+	if rows(got["grandes"]) != `[["CL",15]]` {
+		t.Errorf("jefa grandes: %s (%s)", rows(got["grandes"]), got["grandes"].Error)
+	}
 	// Picker: region = CL narrows every chart.
 	got = jefa.data("tienda", sig("CL", "{}", ""))
 	if rows(got["por_region"]) != `[["CL",450]]` || rows(got["total"]) != `[[450]]` {
@@ -248,6 +254,10 @@ func TestE2EDashboards(t *testing.T) {
 	if r := rows(got["por_estado"]); strings.Contains(r, "void") {
 		t.Errorf("ana sees voided orders: %s", r)
 	}
+	// Under ana's row filter (paid only), CL has revenue 150 and AR 200: neither > 300.
+	if rows(got["grandes"]) != `[]` || got["grandes"].Error != "" {
+		t.Errorf("ana grandes: %s (%s)", rows(got["grandes"]), got["grandes"].Error)
+	}
 
 	// lim has only gold.orders: no customers, so charts by region are an error panel.
 	lim := loginWeb(t, base, "lim", "pw-lim-12345")
@@ -255,6 +265,9 @@ func TestE2EDashboards(t *testing.T) {
 	got = lim.data("tienda", sig("", "{}", ""))
 	if !strings.Contains(got["por_region"].Error, "not granted") || got["por_region"].Rows != nil {
 		t.Errorf("lim por_region: %+v", got["por_region"])
+	}
+	if !strings.Contains(got["grandes"].Error, "not granted") || got["grandes"].Rows != nil {
+		t.Errorf("lim grandes: %+v", got["grandes"])
 	}
 	if got["total"].Error != "" || rows(got["total"]) != `[[650]]` {
 		t.Errorf("lim total: %+v", got["total"])
