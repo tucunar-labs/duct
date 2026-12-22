@@ -436,10 +436,6 @@ func isNBPath(p string) bool { return strings.HasPrefix(p, "/nb/") }
 // request is stopped by SameSite=Strict, by the Sec-Fetch-Site and Origin
 // checks below (websocket upgrades included) and by marimo's custom headers.
 // The browser's credentials never reach marimo.
-func (a *app) notebookProxy(w http.ResponseWriter, r *http.Request) {
-	a.notebookProxyFor("")(w, r)
-}
-
 func (a *app) notebookProxyFor(onlyName string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		mode, name := r.PathValue("mode"), r.PathValue("name")

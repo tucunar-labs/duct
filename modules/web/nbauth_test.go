@@ -256,7 +256,9 @@ func TestNBHostLabelAndParseNBURL(t *testing.T) {
 		}
 		seen[lbl] = n
 	}
-	if nbHostLabel("hello") != nbHostLabel("hello") {
+	first := nbHostLabel("hello")
+	second := nbHostLabel("hello")
+	if first != second {
 		t.Error("nbHostLabel is not deterministic")
 	}
 

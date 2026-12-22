@@ -477,12 +477,8 @@ func nbHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// nbAuth redeems a ticket: once, within its TTL, for a console session that is
-// still logged in. It sets the notebook cookie and redirects to the notebook.
-func (a *app) nbAuth(w http.ResponseWriter, r *http.Request) {
-	a.nbAuthFor("")(w, r)
-}
-
+// nbAuthFor redeems a ticket: once, within its TTL, for a console session that
+// is still logged in. It sets the notebook cookie and redirects to the notebook.
 func (a *app) nbAuthFor(onlyName string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		now := a.store.now()
