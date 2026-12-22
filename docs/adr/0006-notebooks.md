@@ -199,7 +199,7 @@ token de un `duct_admin` cuando este lo abre o lo ejecuta. Regla, evaluada en ca
   el código es del repositorio y los notebooks de no admin los frena igualmente la regla de autores). `uv run` no cabe en el sandbox (necesita su caché y red): con `bwrap` la
   tarea o el worker fallan con el motivo; con `auto` el worker arranca sin aislar con un aviso (`[python] command` con un intérprete directo lo arregla).
 - Los workers **conservan la red** (igual que los notebooks): una UDF puede llamar a una API externa; aislarla del todo exigiría quitar `--share-net` para UDFs sin `DUCT_URL`.
-  No cubierto: UDFs ejecutables (`functions/*.toml`, `command = [...]`), que ya corrían con entorno mínimo pero sin bubblewrap.
+  Desde 2026-12-22, las UDFs ejecutables (`functions/*.toml`, `command = [...]`) también corren en bubblewrap con `[sandbox] udf` (sin binds de venv Python, proyecto de solo lectura sin secretos, entorno mínimo).
 - **Protocolo `notebook`** (montaje ASGI, rol único): su app Python corre en bubblewrap con solo `notebooks/` (lectura). No aplica la regla de autores, porque todos los
   visitantes usan la identidad del protocolo: el arranque avisa si hay editores de la consola de un rol menor que el del protocolo (`duct_admin`).
 - **CLI `duct notebook`: sin sandbox, a propósito.** Corre como el desarrollador con su propia sesión (necesita navegador, home y todo el proyecto) y quien la ejecuta ya es

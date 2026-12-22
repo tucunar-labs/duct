@@ -22,9 +22,11 @@
   Arrow IPC over stdin/stdout. A function error leaves the worker alive; I/O errors and timeouts
   (default 60 s per batch, counted once the worker is ready; cold start has its own `StartTimeout`, 2 min) kill it and the pool starts another.
 - **Executables:** `functions/<name>.toml` (`command` as argv, `args`, `returns`, `format` tsv|json,
-  `timeout`): one process per batch, one input line per row, exactly one output line per row.
-- **Environment:** children get `SafeEnv` (allow-list: PATH, HOME, VIRTUAL_ENV, UV_*, MLFLOW_TRACKING_URI...),
-  never `DUCT_*` or `AWS_*`. Tests: `TestPythonFunctions` checks it.
+  `timeout`): one process per batch, one input line per row, exactly one output line per row. Wrapped in
+  bubblewrap when `Options.Sandbox == sandbox.Bwrap` (same project read-only + hidden secrets policy as Python
+  workers, without Python venv binds).
+- **Environment:** children get `SafeEnv` (`Options.ExtraEnv` + allow-list: PATH, HOME, VIRTUAL_ENV, UV_*, MLFLOW_TRACKING_URI...),
+  never `DUCT_*` or `AWS_*`. Tests: `TestPythonFunctions` and `TestExecSandboxedIsolation` check it.
 - **Interpreter:** `Options.Python` (argv prefix); `cmd/duct` fills it from `project.PythonCommand()`.
 - **Guard:** the names returned by `Attach` go to `governance.HandlerOptions.AdminOnlyFunctions`.
 - **Tests:** `udf_test.go` (fake registrar; Python tests need `python/.venv` or `DUCT_TEST_PYTHON`, else skip);

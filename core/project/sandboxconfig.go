@@ -9,7 +9,7 @@ import "fmt"
 //	mode      = "auto"   # "auto" (default: bwrap when it works) | "bwrap" (startup error without it) | "none"
 //	notebooks = ""       # marimo processes of the console (also [notebooks] sandbox, which wins)
 //	jobs      = ""       # python and notebook tasks of jobs/*.yaml and the notebook protocol
-//	udf       = ""       # Python UDF workers (functions/*.py)
+//	udf       = ""       # UDF workers (functions/*.py) and executables (functions/*.toml)
 //	shell     = "none"   # shell tasks: sandboxed only when asked ("auto"/"bwrap" here, or `sandbox: true` in the task)
 //
 // Unlike the others, shell defaults to none: those tasks are deployment glue that writes into the project and uses
