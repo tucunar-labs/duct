@@ -57,6 +57,9 @@ const (
 	MaxLimit = 10000
 	// GridColumns is the width of the layout grid.
 	GridColumns = 12
+	// AdminRole always has access to every dashboard (chart queries still run
+	// under duct_admin's own data grants, row filters and masks).
+	AdminRole   = "duct_admin"
 	maxValues   = 100
 	maxValueLen = 200
 )
@@ -65,6 +68,7 @@ const (
 type Dashboard struct {
 	Title       string   `yaml:"title"`
 	Description string   `yaml:"description"`
+	Grants      []string `yaml:"grants"`
 	Filters     []Filter `yaml:"filters"`
 	Charts      []Chart  `yaml:"charts"`
 
@@ -158,6 +162,19 @@ func (c *Chart) Emits() bool {
 // Receives reports whether cross-filters from other charts apply to it.
 func (c *Chart) Receives() bool { return c.Cross == nil || *c.Cross }
 
+// Allowed reports whether role may view the dashboard. An empty Grants list
+// allows every authenticated role; duct_admin always has access (chart queries
+// still run under duct_admin's own data grants, row filters and masks).
+func (d *Dashboard) Allowed(role string) bool {
+	if len(d.Grants) == 0 || role == AdminRole {
+		return true
+	}
+	if role == "" {
+		return false
+	}
+	return contains(d.Grants, role)
+}
+
 // Chart returns the chart with id.
 func (d *Dashboard) Chart(id string) (*Chart, bool) {
 	for i := range d.Charts {
@@ -220,6 +237,17 @@ func (d *Dashboard) Validate() error {
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 	if strings.TrimSpace(d.Title) == "" {
 		add("title is required")
+	}
+	gseen := map[string]bool{}
+	for i, role := range d.Grants {
+		if !idRe.MatchString(role) {
+			add("grants[%d]: role %q must match %s", i, role, idRe)
+			continue
+		}
+		if gseen[role] {
+			add("grants: duplicate role %q", role)
+		}
+		gseen[role] = true
 	}
 	if len(d.Charts) == 0 {
 		add("at least one chart is required")

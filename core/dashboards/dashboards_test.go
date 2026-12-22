@@ -84,6 +84,8 @@ func TestParseErrors(t *testing.T) {
 		"filter type":   {"title: x\nfilters: [{id: f, type: text, dimension: d}]\ncharts: [{id: a, type: kpi, measures: [m]}]", "type"},
 		"filter chart":  {"title: x\nfilters: [{id: f, type: select, dimension: d, charts: [nope]}]\ncharts: [{id: a, type: kpi, measures: [m]}]", "unknown chart"},
 		"limit":         {"title: x\ncharts: [{id: a, type: kpi, measures: [m], limit: 99999}]", "limit must be"},
+		"grant bad":     {"title: x\ngrants: [Bad-Role]\ncharts: [{id: a, type: kpi, measures: [m]}]", "grants[0]"},
+		"grant dup":     {"title: x\ngrants: [analyst, analyst]\ncharts: [{id: a, type: kpi, measures: [m]}]", "duplicate role"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))
@@ -91,6 +93,28 @@ func TestParseErrors(t *testing.T) {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestDashboardGrants(t *testing.T) {
+	open := mustParse(t, "title: Open\ncharts: [{id: a, type: kpi, measures: [m]}]\n")
+	if !open.Allowed("analyst") || !open.Allowed("duct_admin") || !open.Allowed("") {
+		t.Error("omitted grants should allow every role")
+	}
+	empty := mustParse(t, "title: Empty\ngrants: []\ncharts: [{id: a, type: kpi, measures: [m]}]\n")
+	if !empty.Allowed("analyst") || !empty.Allowed("duct_admin") {
+		t.Error("empty grants should allow every role")
+	}
+	restricted := mustParse(t, "title: Finance\ngrants: [finance, exec]\ncharts: [{id: a, type: kpi, measures: [m]}]\n")
+	for _, r := range []string{"finance", "exec", AdminRole} {
+		if !restricted.Allowed(r) {
+			t.Errorf("role %q should be allowed", r)
+		}
+	}
+	for _, r := range []string{"analyst", "", "finance_ro"} {
+		if restricted.Allowed(r) {
+			t.Errorf("role %q should be denied", r)
+		}
 	}
 }
 
@@ -239,9 +263,13 @@ func TestSchema(t *testing.T) {
 	if err := validate(sample1); err != nil {
 		t.Errorf("sample rejected by the schema: %v", err)
 	}
+	if err := validate("title: x\ngrants: [analyst, finance]\ncharts: [{id: a, type: kpi, measures: [m]}]\n"); err != nil {
+		t.Errorf("valid grants rejected by the schema: %v", err)
+	}
 	for _, bad := range []string{
 		"title: x\ncharts: [{id: a, type: kpi, measures: [m], options: {formatter: f}}]",
 		"title: x\ncharts: [{id: a, type: radar, measures: [m]}]",
+		"title: x\ngrants: [Bad-Role]\ncharts: [{id: a, type: kpi, measures: [m]}]",
 		"charts: []",
 	} {
 		if validate(bad) == nil {

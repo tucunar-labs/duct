@@ -9,6 +9,11 @@
   "properties": {
     "title": {"type": "string", "minLength": 1},
     "description": {"type": "string"},
+    "grants": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/id"},
+      "description": "roles allowed to view this dashboard (empty or omitted: all authenticated roles; duct_admin always has access)"
+    },
     "filters": {
       "type": "array",
       "items": {

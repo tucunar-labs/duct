@@ -39,7 +39,11 @@ func TestDashboardLint(t *testing.T) {
 	if out := mustDuct(t, "dashboard", "list", "--project", root); !strings.Contains(out, "tienda\tTienda\t4 charts") {
 		t.Errorf("list: %q", out)
 	}
-	// Names that the model does not know, a filter that cannot reach a fact, bad format.
+	writeFile(t, filepath.Join(root, "dashboards", "jefes.yaml"), "title: Jefes\ngrants: [jefes, exec]\ncharts: [{id: total, type: kpi, measures: [revenue]}]\n")
+	if out := mustDuct(t, "dashboard", "list", "--project", root); !strings.Contains(out, "jefes\tJefes\t1 charts\tgrants:jefes,exec") {
+		t.Errorf("list with grants: %q", out)
+	}
+	// Names that the model does not know, a filter that cannot reach a fact, bad format, bad grants.
 	writeFile(t, filepath.Join(root, "dashboards", "malo.yaml"), `title: Malo
 filters:
   - {id: qty, type: select, dimension: order_items.qty, measure: revenue}
@@ -48,11 +52,12 @@ charts:
   - {id: b, type: kpi, measures: [revenue]}
 `)
 	writeFile(t, filepath.Join(root, "dashboards", "feo.yaml"), "title: Feo\ncharts: [{id: a, type: radar, measures: [revenue]}]\n")
+	writeFile(t, filepath.Join(root, "dashboards", "perm.yaml"), "title: Perm\ngrants: [Bad-Role, jefes, jefes]\ncharts: [{id: a, type: kpi, measures: [revenue]}]\n")
 	out, errs, code := duct(t, "dashboard", "lint", "--project", root)
 	if code != 1 {
 		t.Fatalf("code %d\n%s%s", code, out, errs)
 	}
-	for _, want := range []string{`unknown measure "nope"`, `chart "b" with filter "qty"`, `type "radar"`, "3 dashboards checked, 2 with errors"} {
+	for _, want := range []string{`unknown measure "nope"`, `chart "b" with filter "qty"`, `type "radar"`, `grants[0]`, `duplicate role "jefes"`, "5 dashboards checked, 3 with errors"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("lint output lacks %q:\n%s", want, out)
 		}
@@ -196,6 +201,7 @@ func TestE2EDashboards(t *testing.T) {
 	t.Parallel()
 	root := semanticProject(t)
 	writeFile(t, filepath.Join(root, "dashboards", "tienda.yaml"), shopDashboard)
+	writeFile(t, filepath.Join(root, "dashboards", "solo_jefes.yaml"), "title: Solo jefes\ngrants: [jefes]\ncharts: [{id: total, type: kpi, measures: [revenue]}]\n")
 	base := startWeb(t, root)
 
 	sig := func(region, cross, ev string) map[string]any {
@@ -252,5 +258,24 @@ func TestE2EDashboards(t *testing.T) {
 	}
 	if got["total"].Error != "" || rows(got["total"]) != `[[650]]` {
 		t.Errorf("lim total: %+v", got["total"])
+	}
+
+	// Dashboard grants: solo_jefes is visible and queryable by jefes, hidden and 403 for analistas.
+	if _, listBody := jefa.do("GET", "/dashboards", "", nil); !strings.Contains(listBody, `href="/dashboards/solo_jefes"`) {
+		t.Errorf("jefa list lacks solo_jefes")
+	}
+	jefa.page("solo_jefes")
+	if got := jefa.data("solo_jefes", map[string]any{"cross": "{}", "ev": ""}); rows(got["total"]) != `[[650]]` {
+		t.Errorf("jefa solo_jefes total: %+v", got["total"])
+	}
+	if _, listBody := ana.do("GET", "/dashboards", "", nil); strings.Contains(listBody, `href="/dashboards/solo_jefes"`) {
+		t.Errorf("ana list shows solo_jefes")
+	}
+	if resp, _ := ana.do("GET", "/dashboards/solo_jefes", "", nil); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("ana GET solo_jefes: got %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := ana.do("POST", "/dashboards/solo_jefes/data", `{"cross":"{}","ev":""}`, map[string]string{
+		"Content-Type": "application/json", "Datastar-Request": "true", "X-CSRF-Token": ana.csrf}); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("ana POST solo_jefes/data: got %d, want 403", resp.StatusCode)
 	}
 }

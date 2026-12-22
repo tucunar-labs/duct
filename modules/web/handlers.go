@@ -336,7 +336,7 @@ func (a *app) catalog(w http.ResponseWriter, r *http.Request, sess session) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	links, _ := a.dashboardLinks()
+	links, _ := a.dashboardLinks(sess.who.Role)
 	p := a.page(sess, "Catálogo", "catalog")
 	p.Pinned = true
 	_ = catalogPage(p, schemas, msg, links).Render(r.Context(), w)

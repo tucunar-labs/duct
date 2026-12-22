@@ -141,7 +141,11 @@ func dashboardList(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	for _, d := range ok {
-		_, _ = fmt.Fprintf(stdout, "%s\t%s\t%d charts\n", d.Name, d.Title, len(d.Charts))
+		extra := ""
+		if len(d.Grants) > 0 {
+			extra = "\tgrants:" + strings.Join(d.Grants, ",")
+		}
+		_, _ = fmt.Fprintf(stdout, "%s\t%s\t%d charts%s\n", d.Name, d.Title, len(d.Charts), extra)
 	}
 	for name, e := range bad {
 		_, _ = fmt.Fprintf(stdout, "%s\tINVALID: %s\n", name, strings.SplitN(e.Error(), "\n", 2)[0])
