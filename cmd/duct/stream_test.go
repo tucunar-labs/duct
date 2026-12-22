@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alonsoburon/duct/core/metrics"
 	"github.com/alonsoburon/duct/core/project"
 	"github.com/alonsoburon/duct/core/stream"
 )
@@ -158,5 +159,152 @@ func TestStreamWriter(t *testing.T) {
 	runWriter(t, p, cfg, f2, 3)
 	if got := queryCSV(t, root, "SELECT count(*) AS n, count(DISTINCT _kafka_offset) AS d FROM bronze.sensors"); got != "n,d\n4,4" {
 		t.Fatalf("redelivery duplicated rows: %q", got)
+	}
+}
+
+func TestStreamDLQAndMetrics(t *testing.T) {
+	t.Parallel()
+	root := newProject(t)
+	p, err := project.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "dlq_events"
+	eng, err := openEngine(context.Background(), p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Exec(context.Background(), `CREATE SCHEMA IF NOT EXISTS bronze;
+		CREATE TABLE bronze.dlq_events (
+			id VARCHAR,
+			temp DOUBLE,
+			cnt INTEGER,
+			ok BOOLEAN,
+			ts TIMESTAMPTZ,
+			d DATE,
+			amount DECIMAL(10,2),
+			u UUID,
+			meta JSON,
+			_kafka_partition INTEGER,
+			_kafka_offset BIGINT,
+			_kafka_ts TIMESTAMPTZ,
+			_kafka_key VARCHAR,
+			_ingested_at TIMESTAMPTZ
+		)`); err != nil {
+		_ = eng.Close()
+		t.Fatal(err)
+	}
+	_ = eng.Close()
+
+	cfg := streamCfg(t, "name: "+name+"\ntopic: t\nbatch: {max_rows: 100, max_interval: 50ms}\non_type_error: dlq\n")
+	f := newFake()
+	f.polls <- []stream.Record{
+		rec(0, `{"id":"e1","temp":21,"cnt":1,"ok":true,"ts":"2026-10-07T12:00:00Z","d":"2026-10-07","amount":12.34,"u":"550e8400-e29b-41d4-a716-446655440000","meta":"hello"}`),
+		rec(1, `{"id":"bad_temp","temp":"hot"}`),
+		rec(2, `{"id":"bad_cnt","cnt":3.14}`),
+		rec(3, `{"id":"bad_ok","ok":"nope"}`),
+		rec(4, `{"id":"bad_ts","ts":"not-ts"}`),
+		rec(5, `{"id":"bad_date","d":"2026-99-99"}`),
+		rec(6, `{"id":"bad_amount","amount":"abc"}`),
+		rec(7, `{"id":"bad_uuid","u":"xyz"}`),
+		rec(8, `not json`),
+		rec(9, `{"id":"e2","temp":22.5,"cnt":2,"ok":false,"meta":{"k":1},"note":"evolved"}`),
+	}
+	runWriter(t, p, cfg, f, 10)
+
+	if got := queryCSV(t, root, "SELECT id, temp, cnt, ok, d::VARCHAR, amount::VARCHAR, u::VARCHAR, meta::VARCHAR, note FROM bronze.dlq_events ORDER BY _kafka_offset"); got != "id,temp,cnt,ok,CAST(d AS VARCHAR),CAST(amount AS VARCHAR),CAST(u AS VARCHAR),CAST(meta AS VARCHAR),note\ne1,21,1,true,2026-10-07,12.34,550e8400-e29b-41d4-a716-446655440000,\"\"\"hello\"\"\",\ne2,22.5,2,false,,,,\"{\"\"k\"\":1}\",evolved" {
+		t.Fatalf("landed rows: %q", got)
+	}
+	if got := queryCSV(t, root, "SELECT count(*) AS n FROM bronze.dlq_events_rejects"); got != "n\n8" {
+		t.Fatalf("reject count: %q", got)
+	}
+	if got := queryCSV(t, root, "SELECT _kafka_offset, error FROM bronze.dlq_events_rejects ORDER BY 1"); !strings.Contains(got, `1,"incompatible type for column ""temp"": got string, target is DOUBLE"`) || !strings.Contains(got, "8,") {
+		t.Fatalf("rejects: %q", got)
+	}
+
+	// Redeliver offsets 0..9 plus one new row to verify skipped metric.
+	f2 := newFake()
+	f2.polls <- []stream.Record{
+		rec(0, `{"id":"e1","temp":21}`),
+		rec(9, `{"id":"e2","temp":22.5}`),
+		rec(10, `{"id":"e3","temp":23.0}`),
+	}
+	runWriter(t, p, cfg, f2, 3)
+
+	reg := metrics.Default()
+	if got := reg.Counter("duct_stream_rows_total", "", "stream").Value(name); got != 3 {
+		t.Errorf("duct_stream_rows_total = %v, want 3", got)
+	}
+	if got := reg.Counter("duct_stream_rejects_total", "", "stream").Value(name); got != 8 {
+		t.Errorf("duct_stream_rejects_total = %v, want 8", got)
+	}
+	if got := reg.Counter("duct_stream_dlq_total", "", "stream", "reason").Value(name, stream.RejectTypeMismatch); got != 7 {
+		t.Errorf("duct_stream_dlq_total[type_mismatch] = %v, want 7", got)
+	}
+	if got := reg.Counter("duct_stream_dlq_total", "", "stream", "reason").Value(name, stream.RejectInvalidJSON); got != 1 {
+		t.Errorf("duct_stream_dlq_total[invalid_json] = %v, want 1", got)
+	}
+	if got := reg.Counter("duct_stream_skipped_total", "", "stream").Value(name); got != 2 {
+		t.Errorf("duct_stream_skipped_total = %v, want 2", got)
+	}
+	if got := reg.Counter("duct_stream_batches_total", "", "stream").Value(name); got != 2 {
+		t.Errorf("duct_stream_batches_total = %v, want 2", got)
+	}
+	if got := reg.Histogram("duct_stream_batch_duration_seconds", "", nil, "stream").Count(name); got != 2 {
+		t.Errorf("duct_stream_batch_duration_seconds count = %v, want 2", got)
+	}
+}
+
+func TestStreamTypeErrorFailStallsAndRetries(t *testing.T) {
+	t.Parallel()
+	root := newProject(t)
+	p, err := project.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "fail_events"
+	eng, err := openEngine(context.Background(), p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Exec(context.Background(), `CREATE SCHEMA IF NOT EXISTS bronze;
+		CREATE TABLE bronze.fail_events (
+			id VARCHAR,
+			temp DOUBLE,
+			_kafka_partition INTEGER,
+			_kafka_offset BIGINT,
+			_kafka_ts TIMESTAMPTZ,
+			_kafka_key VARCHAR,
+			_ingested_at TIMESTAMPTZ
+		)`); err != nil {
+		_ = eng.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	cfg := streamCfg(t, "name: "+name+"\ntopic: t\nbatch: {max_rows: 100, max_interval: 20ms}\n")
+	f := newFake()
+	f.polls <- []stream.Record{rec(0, `{"id":"bad","temp":"hot"}`)}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	w := &stream.Writer{Eng: eng, Cfg: cfg, Consumer: f, Log: slog.New(slog.DiscardHandler)}
+	go func() { done <- w.Run(ctx) }()
+
+	retries := metrics.Default().Counter("duct_stream_retries_total", "", "stream")
+	deadline := time.Now().Add(5 * time.Second)
+	for retries.Value(name) < 1 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("expected at least 1 retry for incompatible type with on_type_error: fail")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if f.committedCount() != 0 {
+		t.Fatalf("offsets must stay uncommitted on fail, got %d", f.committedCount())
 	}
 }

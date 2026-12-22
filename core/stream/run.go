@@ -17,26 +17,36 @@ import (
 
 // BatchInfo describes one micro-batch after its offsets were committed.
 type BatchInfo struct {
-	Stream   string
-	Rows     int           // rows landed in the target table
-	Rejected int           // messages diverted to <target>_rejects
-	Skipped  int           // redelivered messages already in the table
-	Elapsed  time.Duration // write time (all attempts)
-	Age      time.Duration // oldest message timestamp -> commit
+	Stream        string
+	Rows          int            // rows landed in the target table
+	Rejected      int            // messages diverted to <target>_rejects
+	RejectReasons map[string]int // rejected message counts keyed by Reject.Reason
+	Skipped       int            // redelivered messages already in the table
+	Elapsed       time.Duration  // write time (all attempts)
+	Age           time.Duration  // oldest message timestamp -> commit
 }
 
 var (
-	streamRows    = metrics.Default().Counter("duct_stream_rows_total", "Rows landed in Bronze, by stream.", "stream")
-	streamRejects = metrics.Default().Counter("duct_stream_rejects_total", "Messages set aside in <target>_rejects, by stream.", "stream")
-	streamBatches = metrics.Default().Counter("duct_stream_batches_total", "Micro-batches committed, by stream.", "stream")
-	streamLag     = metrics.Default().Gauge("duct_stream_lag_seconds", "Age of the oldest message of the last committed batch (Kafka timestamp to commit), by stream.", "stream")
-	streamLast    = metrics.Default().Gauge("duct_stream_last_commit_timestamp_seconds", "Unix time of the last committed batch, by stream.", "stream")
+	streamRows     = metrics.Default().Counter("duct_stream_rows_total", "Rows landed in Bronze, by stream.", "stream")
+	streamRejects  = metrics.Default().Counter("duct_stream_rejects_total", "Messages set aside in <target>_rejects, by stream.", "stream")
+	streamDLQ      = metrics.Default().Counter("duct_stream_dlq_total", "Messages diverted to <target>_rejects, by stream and reason.", "stream", "reason")
+	streamSkipped  = metrics.Default().Counter("duct_stream_skipped_total", "Redelivered messages dropped because their offset was already in Bronze, by stream.", "stream")
+	streamRetries  = metrics.Default().Counter("duct_stream_retries_total", "Failed micro-batch write attempts retried with backoff, by stream.", "stream")
+	streamBatches  = metrics.Default().Counter("duct_stream_batches_total", "Micro-batches committed, by stream.", "stream")
+	streamDuration = metrics.Default().Histogram("duct_stream_batch_duration_seconds", "Micro-batch write latency across all attempts, by stream.", nil, "stream")
+	streamLag      = metrics.Default().Gauge("duct_stream_lag_seconds", "Age of the oldest message of the last committed batch (Kafka timestamp to commit), by stream.", "stream")
+	streamLast     = metrics.Default().Gauge("duct_stream_last_commit_timestamp_seconds", "Unix time of the last committed batch, by stream.", "stream")
 )
 
 func observeBatch(i BatchInfo) {
 	streamRows.Add(float64(i.Rows), i.Stream)
 	streamRejects.Add(float64(i.Rejected), i.Stream)
+	for reason, n := range i.RejectReasons {
+		streamDLQ.Add(float64(n), i.Stream, reason)
+	}
+	streamSkipped.Add(float64(i.Skipped), i.Stream)
 	streamBatches.Inc(i.Stream)
+	streamDuration.Observe(i.Elapsed.Seconds(), i.Stream)
 	streamLag.Set(i.Age.Seconds(), i.Stream)
 	streamLast.Set(float64(time.Now().Unix()), i.Stream)
 }
@@ -67,10 +77,11 @@ type Writer struct {
 //     redelivery does not duplicate rows: effectively once into Bronze. Only a
 //     producer that publishes the same event twice (different offsets) can
 //     still create duplicates; deduplicate those downstream.
-//   - A failing write (catalog down, type conflict...) is retried with
-//     backoff and never skipped: the stream stalls and the data waits in
-//     Kafka. Only messages that are not JSON objects are set aside, in
-//     <target>_rejects.
+//   - A failing write (catalog down, or a type conflict when on_type_error is
+//     "fail") is retried with backoff and never skipped: the stream stalls and
+//     the data waits in Kafka. Messages that are not JSON objects — and, when
+//     on_type_error is "dlq", messages with values incompatible with existing
+//     columns — are set aside in <target>_rejects.
 func (w *Writer) Run(ctx context.Context) error {
 	if w.Log == nil {
 		w.Log = slog.Default()
@@ -107,7 +118,10 @@ func (w *Writer) Run(ctx context.Context) error {
 		}
 		info, err := w.handle(ctx, log, recs)
 		if err != nil {
-			return err // only context cancellation gets here
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
 		}
 		observeBatch(info)
 		if w.OnBatch != nil {
@@ -161,14 +175,15 @@ func (w *Writer) handle(ctx context.Context, log *slog.Logger, recs []Record) (B
 	}
 	wait := 250 * time.Millisecond
 	for {
-		rows, rejected, skipped, err := w.write(ctx, recs)
+		rows, rejected, skipped, reasons, err := w.write(ctx, recs)
 		if err == nil {
-			info.Rows, info.Rejected, info.Skipped = rows, rejected, skipped
+			info.Rows, info.Rejected, info.Skipped, info.RejectReasons = rows, rejected, skipped, reasons
 			break
 		}
 		if ctx.Err() != nil {
 			return info, ctx.Err()
 		}
+		streamRetries.Inc(w.Cfg.Name)
 		log.Warn("batch not written, retrying (offsets stay uncommitted)", "err", err, "in", wait)
 		sleep(ctx, wait)
 		if wait *= 2; wait > 30*time.Second {
@@ -193,12 +208,12 @@ func (w *Writer) handle(ctx context.Context, log *slog.Logger, recs []Record) (B
 }
 
 // write lands the batch in one lake transaction.
-func (w *Writer) write(ctx context.Context, recs []Record) (rows, rejected, skipped int, err error) {
+func (w *Writer) write(ctx context.Context, recs []Record) (rows, rejected, skipped int, reasons map[string]int, err error) {
 	fresh := make([]Record, 0, len(recs))
 	for _, r := range recs {
 		hw, err := w.highWater(ctx, r.Partition)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, nil, err
 		}
 		if r.Offset <= hw {
 			skipped++
@@ -207,16 +222,23 @@ func (w *Writer) write(ctx context.Context, recs []Record) (rows, rejected, skip
 		fresh = append(fresh, r)
 	}
 	if len(fresh) == 0 {
-		return 0, 0, skipped, nil
+		return 0, 0, skipped, nil, nil
 	}
-	d, err := Decode(fresh, nil)
+	target := LakeTable(w.Cfg.Target)
+	var targetTypes map[string]string
+	if w.Cfg.OnTypeError == OnTypeErrorDLQ {
+		targetTypes, err = target.Describe(ctx, contract.Tx(w.Eng))
+		if err != nil {
+			return 0, 0, 0, nil, err
+		}
+	}
+	d, err := DecodeForTable(fresh, targetTypes, nil)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, nil, err
 	}
 	if d.Rec != nil {
 		defer d.Rec.Release()
 	}
-	target := LakeTable(w.Cfg.Target)
 	err = txretry.Do(ctx, txretry.Default, func(ctx context.Context) error {
 		var input contract.Stream
 		if d.Rec != nil {
@@ -236,7 +258,17 @@ func (w *Writer) write(ctx context.Context, recs []Record) (rows, rejected, skip
 			return w.reject(ctx, tx, d.Rejects)
 		})
 	})
-	return rows, len(d.Rejects), skipped, err
+	if err == nil && len(d.Rejects) > 0 {
+		reasons = map[string]int{}
+		for _, r := range d.Rejects {
+			reason := r.Reason
+			if reason == "" {
+				reason = RejectInvalidJSON
+			}
+			reasons[reason]++
+		}
+	}
+	return rows, len(d.Rejects), skipped, reasons, err
 }
 
 const rejectsDDL = `CREATE TABLE IF NOT EXISTS %s (
