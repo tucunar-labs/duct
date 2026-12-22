@@ -74,6 +74,9 @@ var (
 	severities = map[string]bool{"info": true, "warning": true, "error": true, "critical": true}
 )
 
+// ValidSeverity reports whether s is a valid alert severity (case-insensitive).
+func ValidSeverity(s string) bool { return severities[strings.ToLower(s)] }
+
 // ParseRule reads one rule; name comes from the file name.
 func ParseRule(name, src string) (Rule, error) {
 	r := Rule{Name: name, Every: DefaultEvery, Severity: DefaultSeverity}

@@ -118,13 +118,27 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	persistedPending, err := r.store.Pending(ctx)
+	if err != nil {
+		return err
+	}
 	trackers := make(map[string]*Tracker, len(r.Rules))
 	for _, rule := range r.Rules {
-		trackers[rule.Name] = NewTracker(rule, persisted[rule.Name])
+		tr := NewTracker(rule, persisted[rule.Name])
+		tr.SeedPending(persistedPending[rule.Name])
+		trackers[rule.Name] = tr
 		delete(persisted, rule.Name)
+		delete(persistedPending, rule.Name)
 	}
-	for gone := range persisted { // rule deleted while firing: nobody will resolve it
-		r.Log.Warn("rule no longer exists; dropping its firing alerts", "rule", gone)
+	goneRules := map[string]bool{}
+	for gone := range persisted {
+		goneRules[gone] = true
+	}
+	for gone := range persistedPending {
+		goneRules[gone] = true
+	}
+	for gone := range goneRules { // rule deleted while firing/pending: nobody will resolve it
+		r.Log.Warn("rule no longer exists; dropping its persisted alerts", "rule", gone)
 		if err := r.store.Forget(ctx, gone); err != nil {
 			return err
 		}
@@ -279,14 +293,27 @@ func (r *Runner) ruleLoop(ctx context.Context, rule Rule, tr *Tracker, deliverie
 		case err == nil:
 			lastErr = ""
 			now := time.Now()
-			for _, t := range tr.Apply(now, hits) {
-				r.handle(ctx, rule, t, ttl, lastSeen[t.Key], deliveries)
+			ts, delta := tr.apply(now, hits)
+			clearedPending := make(map[string]bool, len(delta.PendingCleared))
+			for _, k := range delta.PendingCleared {
+				clearedPending[k] = true
+			}
+			firedKeys := map[string]bool{}
+			for _, t := range ts {
+				clearPend := t.State == contract.AlertFiring && clearedPending[t.Key]
+				if clearPend {
+					firedKeys[t.Key] = true
+				}
+				r.handle(ctx, rule, t, ttl, lastSeen[t.Key], clearPend, deliveries)
 				if t.State == contract.AlertFiring {
 					confirmed[t.Key] = now
 				}
 				if t.State == contract.AlertResolved {
 					delete(confirmed, t.Key)
 				}
+			}
+			if !delta.empty() {
+				r.persistClocks(ctx, rule, delta, firedKeys)
 			}
 			// Tell the shared state this instance still sees the alerts firing,
 			// so no other instance resolves them (or fires them again).
@@ -350,13 +377,44 @@ func (t *Tracker) hitsFiring(hits []Hit) []Hit {
 	return out
 }
 
+// persistClocks saves FOR (pending) and RESOLVE_FOR (clearing) waiting clock
+// deltas. Keys in deferPending are cleared inside handle right after
+// ClaimFiring finishes so a crash before claiming does not reset FOR.
+func (r *Runner) persistClocks(ctx context.Context, rule Rule, delta ClockChanges, deferPending map[string]bool) {
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	for k, since := range delta.PendingSet {
+		if err := r.store.SetPending(pctx, rule.Name, k, since); err != nil {
+			r.Log.Warn("alert clock: pending not persisted", "rule", rule.Name, "key", k, "err", err)
+		}
+	}
+	for _, k := range delta.PendingCleared {
+		if deferPending[k] {
+			continue
+		}
+		if err := r.store.ClearPending(pctx, rule.Name, k); err != nil {
+			r.Log.Warn("alert clock: pending not cleared", "rule", rule.Name, "key", k, "err", err)
+		}
+	}
+	for k, since := range delta.ClearingSet {
+		if err := r.store.SetClearing(pctx, rule.Name, k, since); err != nil {
+			r.Log.Warn("alert clock: clearing not persisted", "rule", rule.Name, "key", k, "err", err)
+		}
+	}
+	for _, k := range delta.ClearingCleared {
+		if err := r.store.SetClearing(pctx, rule.Name, k, time.Time{}); err != nil {
+			r.Log.Warn("alert clock: clearing not cleared", "rule", rule.Name, "key", k, "err", err)
+		}
+	}
+}
+
 // handle decides, with the shared state, whether this instance sends the
 // notification of a transition the local tracker produced. When another
 // instance already did (or owns the alert now), nothing is sent and the local
 // tracker simply goes along. The claim runs in the alert's own queue, after
 // the delivery of the previous transition of the same alert has closed its
 // claim (a resolved still going out must not look like "already firing").
-func (r *Runner) handle(ctx context.Context, rule Rule, t Transition, ttl time.Duration, lastSeen time.Time, wg *sync.WaitGroup) {
+func (r *Runner) handle(ctx context.Context, rule Rule, t Transition, ttl time.Duration, lastSeen time.Time, clearPending bool, wg *sync.WaitGroup) {
 	wg.Add(1)
 	r.serial.Do(rule.Name+"\x00"+t.Key, func() {
 		defer wg.Done()
@@ -368,6 +426,11 @@ func (r *Runner) handle(ctx context.Context, rule Rule, t Transition, ttl time.D
 		switch t.State {
 		case contract.AlertFiring:
 			won, err = r.coord.ClaimFiring(cctx, rule, t, ttl)
+			if clearPending {
+				if cerr := r.store.ClearPending(cctx, rule.Name, t.Key); cerr != nil {
+					r.Log.Warn("alert clock: pending not cleared", "rule", rule.Name, "key", t.Key, "err", cerr)
+				}
+			}
 		case StateReminder:
 			won, err = r.coord.ClaimReminder(cctx, rule, t.Key)
 		default:
@@ -488,7 +551,7 @@ func (r *Runner) deliver(ctx context.Context, rule Rule, t Transition, ttl time.
 			sum string
 			ok  bool
 		)
-		if sil, err := SilencedBy(dctx, r.Lake, rule.Name, t.Key, time.Now()); err != nil {
+		if sil, err := SilencedByAlert(dctx, r.Lake, rule.Name, t.Key, rule.Severity, labels, time.Now()); err != nil {
 			r.Log.Warn("silences not readable; notifying", "rule", rule.Name, "err", err)
 		} else if sil != nil {
 			sum, ok = fmt.Sprintf("silenced #%d until %s (%s)", sil.ID, sil.Expires.Format(time.RFC3339), sil.Reason), true

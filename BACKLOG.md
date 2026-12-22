@@ -253,7 +253,11 @@ Pendientes conocidos para v0.2:
       Evidencia: `TestJobsHotReload`, `TestJobsCatchup`, `TestJobsHistoryRetention`.
 - [ ] Semántica: preagregados incrementales (hoy reconstrucción completa por rol), dashboards YAML con
       filtros de métrica, `refresh` por horario.
-- [ ] Alertas: persistir los relojes de `FOR`/`RESOLVE_FOR`; silencios por etiqueta/severidad.
+- [x] Alertas (2026-12-22, ADR 0009): relojes de `FOR`/`RESOLVE_FOR` persistidos (migración 15
+      `alerts_v3`: `duct.duct_alert_pending` y `duct.duct_alert_state.clearing_since_us`) y silencios
+      por severidad y etiquetas (`duct alerts silence [<regla>] [--severity S] [--label k=v ...]`).
+      Evidencia: `TestTrackerClockChangesAndSeeds`, `TestSilenceMatchesAlert`,
+      `TestTiming/TestAlertsPersistClocks`, `TestTiming/TestAlertsSilencesByLabelAndSeverity`.
 - [ ] Un test de integración deja un contenedor RustFS vivo (`peaceful_mendel`, imagen rustfs, visto 2026-10-18): revisar cleanup en `test/integration/*s3*`.
 - [ ] Iceberg REST para OpenSharing: diferido por tamaño (~2.000 líneas), no por viabilidad: RustFS sí da STS (ADR 0007).
 - [x] Menor privilegio de los autores y sandbox de tareas (2026-10-18, ADR 0006 y 0005): el código de un notebook corre con el menor privilegio entre el lector y sus autores sin
