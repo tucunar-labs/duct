@@ -206,8 +206,9 @@ token de un `duct_admin` cuando este lo abre o lo ejecuta. Regla, evaluada en ca
 - **CLI `duct notebook`: sin sandbox, a propósito.** Corre como el desarrollador con su propia sesión (necesita navegador, home y todo el proyecto) y quien la ejecuta ya es
   dueño del directorio del proyecto, de `.duct/` y del lake: no hay frontera de privilegios que defender. Los notebooks que corren para otros (consola, jobs, protocolo) sí están aislados.
 
-**Residuales (2026-10-18, tras este cierre):** la regla compara *roles*, no permisos: dos roles no admin son «no comparables» y piden confianza, aunque uno sea subconjunto del otro;
-la confianza es ciega para un visor (no ve el código, solo un editor ve el diff); un guardado de un usuario del mismo rol cuenta como revisión aunque no leyera todo;
+**Actualización 2026-12-22 — contención por permisos:** `Policy.Evaluate` compara los permisos efectivos de cada rol (`duct_grants`, `duct_row_filters` y `duct_masks`, con `duct_admin` como tope y comparación conservadora por igualdad normalizada de predicados/máscaras): si un autor sin revisar contiene al lector, se ignora (no escala nada); si el lector contiene a todos los autores sin revisar y uno es mínimo entre ellos, el kernel corre con el token de ese autor (con banner); solo los roles realmente incomparables piden confianza.
+
+**Residuales (2026-12-22):** la confianza es ciega para un visor (no ve el código, solo un editor ve el diff); un guardado de un usuario del mismo rol cuenta como revisión aunque no leyera todo;
 una ventana de ≤ 2 s entre un cambio hecho desde un sandbox de edición y su atribución (la apertura atribuye antes de decidir, el job no: ahí manda el último
 registro); el archivo puede cambiar entre la comprobación de un job y el arranque de la tarea; el resto de los residuales de arriba (red compartida, un origen para todos los notebooks).
 - Evidencia: `TestNotebooksAuthorTrust` (analista edita y admin abre: token y banner del analista, `Confiar` pasa al rol del admin y queda auditado, una edición nueva lo revoca,

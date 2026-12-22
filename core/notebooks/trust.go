@@ -23,11 +23,15 @@ import (
 //     hash; audited) for the content it was given on.
 //   - The authors of the versions after the newest review are the unreviewed authors. With none, the code runs
 //     as the reader.
-//   - Reader duct_admin, unreviewed authors of a single non-admin role: the code runs with the token of the latest
-//     such author (their code, their data access), with a banner. Several non-admin roles: needs trust.
-//   - Reader of another role: admin authors are ignored (running their code with less rights escalates
-//     nothing); an author of a third role is not comparable and needs trust (running it as the reader would
-//     expose the reader's data to the author, running it as the author would expose the author's to the reader).
+//   - Reader duct_admin (or any role whose data permissions contain the unreviewed authors'): if every remaining
+//     unreviewed author's permissions are a subset of the reader's, and one author's role is contained in all of
+//     them (e.g. a single lower role, or a chain junior ⊂ senior), the code runs with the token of the newest
+//     such least-privileged author, with a banner. Incomparable lower roles require trust.
+//   - Reader with fewer permissions than an author (including non-admin readers of duct_admin code): that author
+//     is ignored because running their code with fewer rights escalates nothing.
+//   - Incomparable roles (neither contains the other's grants, row filters, and column masks) require trust:
+//     running the code as the reader would expose the reader's data to the author, running it as the author
+//     would expose the author's to the reader.
 //   - Authors Duct cannot attribute need trust: a user that no longer exists or is disabled, and the marker
 //     unknownAuthor (several editors were live when a file changed behind the editor's back). Changes outside
 //     Duct ("externo": git, a shell) and the "sistema" baseline are repository code, outside this boundary.
@@ -130,10 +134,7 @@ func (pl Policy) Evaluate(ctx context.Context, reader contract.Identity, name, h
 		}
 	}
 	v.Authors = unreviewed
-	var (
-		lower     []string // unreviewed authors with a role that is not the reader's and not admin
-		lowerRole = map[string]bool{}
-	)
+	var others []string // active unreviewed authors with a different role than the reader
 	for _, a := range unreviewed {
 		switch a {
 		case externalAuthor, systemAuthor:
@@ -143,31 +144,188 @@ func (pl Policy) Evaluate(ctx context.Context, reader contract.Identity, name, h
 			return v, nil
 		}
 		u, ok := users[a]
-		switch {
-		case !ok || u.disabled:
+		if !ok || u.disabled {
 			v.NeedTrust, v.Reason = true, "its author "+a+" no longer exists or is disabled"
 			return v, nil
-		case u.role == AdminRole && reader.Role != AdminRole:
-			continue // their rights are higher: running their code with the reader's lowers it
 		}
-		lower = append(lower, a)
-		lowerRole[u.role] = true
+		others = append(others, a)
 	}
-	switch {
-	case len(lower) == 0:
-		return v, nil
-	case reader.Role == AdminRole && len(lowerRole) == 1:
-		v.RunAs, v.RunAsRole, v.Limited = lower[0], users[lower[0]].role, true
+	if len(others) == 0 {
 		return v, nil
 	}
-	v.NeedTrust = true
-	v.Reason = "it was changed by " + strings.Join(lower, ", ") + " (role " + joinKeys(lowerRole) + "), whose privileges are not comparable with " + reader.Role
-	return v, nil
+	perms, err := pl.loadPerms(ctx)
+	if err != nil {
+		return v, err
+	}
+	return evaluateAuthors(v, reader, others, users, perms), nil
 }
 
 type userRow struct {
 	role     string
 	disabled bool
+}
+
+type grantKey struct {
+	relation  string
+	privilege string
+}
+
+type rolePerms struct {
+	admin   bool
+	grants  map[grantKey]bool
+	filters map[string]string            // normIdent(relation) -> normExpr(predicate)
+	masks   map[string]map[string]string // normIdent(relation) -> normIdent(column) -> normExpr(expr)
+}
+
+type permTable map[string]*rolePerms
+
+func (pt permTable) of(role string) *rolePerms {
+	if role == AdminRole {
+		return &rolePerms{admin: true}
+	}
+	if p := pt[role]; p != nil {
+		return p
+	}
+	return &rolePerms{}
+}
+
+func (pt permTable) ensure(role string) *rolePerms {
+	p := pt[role]
+	if p == nil {
+		p = &rolePerms{}
+		pt[role] = p
+	}
+	return p
+}
+
+func normIdent(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+func normExpr(s string) string  { return strings.Join(strings.Fields(strings.TrimSpace(s)), " ") }
+
+// contains reports whether sup's effective data permissions are a superset of sub's.
+// It is conservative: SQL predicates and mask expressions are compared for normalized
+// equality only (never inferred), so unknown equivalence returns false.
+func (sup *rolePerms) contains(sub *rolePerms) bool {
+	if sup.admin {
+		return true
+	}
+	if sub.admin {
+		return false
+	}
+	for g := range sub.grants {
+		if !sup.grants[g] {
+			return false
+		}
+		if sf, ok := sup.filters[g.relation]; ok {
+			subf, subOK := sub.filters[g.relation]
+			if !subOK || sf != subf {
+				return false
+			}
+		}
+		if sm := sup.masks[g.relation]; len(sm) > 0 {
+			subm := sub.masks[g.relation]
+			for col, expr := range sm {
+				subExpr, subOK := subm[col]
+				if !subOK || expr != subExpr {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (pl Policy) loadPerms(ctx context.Context) (permTable, error) {
+	pt := permTable{}
+	gs, err := pl.rows(ctx, `SELECT role, relation, privilege FROM duct.duct_grants`)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range gs {
+		p := pt.ensure(r[0])
+		if p.grants == nil {
+			p.grants = map[grantKey]bool{}
+		}
+		p.grants[grantKey{relation: normIdent(r[1]), privilege: normIdent(r[2])}] = true
+	}
+	fs, err := pl.rows(ctx, `SELECT role, relation, predicate FROM duct.duct_row_filters`)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range fs {
+		p := pt.ensure(r[0])
+		if p.filters == nil {
+			p.filters = map[string]string{}
+		}
+		p.filters[normIdent(r[1])] = normExpr(r[2])
+	}
+	ms, err := pl.rows(ctx, `SELECT role, relation, column_name, expr FROM duct.duct_masks`)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range ms {
+		p := pt.ensure(r[0])
+		if p.masks == nil {
+			p.masks = map[string]map[string]string{}
+		}
+		rel := normIdent(r[1])
+		if p.masks[rel] == nil {
+			p.masks[rel] = map[string]string{}
+		}
+		p.masks[rel][normIdent(r[2])] = normExpr(r[3])
+	}
+	return pt, nil
+}
+
+// evaluateAuthors compares active unreviewed authors against reader using effective role permissions.
+func evaluateAuthors(v Verdict, reader contract.Identity, others []string, users map[string]userRow, perms permTable) Verdict {
+	readerPerms := perms.of(reader.Role)
+	var (
+		lower     []string // authors whose role permissions are strictly contained in reader's
+		incomp    []string
+		incompSet = map[string]bool{}
+		lowerRole = map[string]bool{}
+	)
+	for _, a := range others {
+		ar := users[a].role
+		ap := perms.of(ar)
+		switch {
+		case ap.contains(readerPerms):
+			continue // author already has every permission reader has: running as reader escalates nothing
+		case readerPerms.contains(ap):
+			lower = append(lower, a)
+			lowerRole[ar] = true
+		default:
+			incomp = append(incomp, a)
+			incompSet[ar] = true
+		}
+	}
+	if len(incomp) > 0 {
+		v.NeedTrust = true
+		v.Reason = "it was changed by " + strings.Join(incomp, ", ") + " (role " + joinKeys(incompSet) + "), whose privileges are not comparable with " + reader.Role
+		return v
+	}
+	if len(lower) == 0 {
+		return v
+	}
+	// All remaining authors are subsets of reader: pick the newest author whose role is
+	// contained in every other lower author's role (least privilege across the whole set).
+	for _, cand := range lower {
+		cp := perms.of(users[cand].role)
+		ok := true
+		for _, other := range lower {
+			if !perms.of(users[other].role).contains(cp) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			v.RunAs, v.RunAsRole, v.Limited = cand, users[cand].role, true
+			return v
+		}
+	}
+	v.NeedTrust = true
+	v.Reason = "it was changed by " + strings.Join(lower, ", ") + " (role " + joinKeys(lowerRole) + "), whose privileges are not comparable with each other"
+	return v
 }
 
 func joinKeys(m map[string]bool) string {

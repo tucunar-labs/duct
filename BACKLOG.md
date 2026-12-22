@@ -258,13 +258,21 @@ Pendientes conocidos para v0.2:
       por severidad y etiquetas (`duct alerts silence [<regla>] [--severity S] [--label k=v ...]`).
       Evidencia: `TestTrackerClockChangesAndSeeds`, `TestSilenceMatchesAlert`,
       `TestTiming/TestAlertsPersistClocks`, `TestTiming/TestAlertsSilencesByLabelAndSeverity`.
-- [ ] Un test de integración deja un contenedor RustFS vivo (`peaceful_mendel`, imagen rustfs, visto 2026-10-18): revisar cleanup en `test/integration/*s3*`.
+- [x] Fix de fuga de contenedor RustFS en `test/integration/*s3*` (2026-12-22): `podman()` en `odbc_postgres_test.go`
+      ahora separa stdout/stderr (antes `CombinedOutput()` podía contaminar el ID del contenedor con avisos o progreso de pull y
+      romper `podman rm -f` en silencio); `startRustFS` usa `--name` determinista + `--label duct.test=rustfs`, registra
+      `t.Cleanup` con `context.Background()` + timeout (`podman rm -f --ignore -t 5`) antes de `podman run`, y `s.do` fija
+      timeout de 30 s para no bloquear el sondeo hasta `SIGQUIT`. Evidencia: `go vet -tags "integration duckdb_arrow" ./test/integration/...`
+      y compilación `go test -tags "integration duckdb_arrow" -c -o /dev/null ./test/integration/...` (pendiente re-ejecutar contra RustFS real en CI).
 - [ ] Iceberg REST para OpenSharing: diferido por tamaño (~2.000 líneas), no por viabilidad: RustFS sí da STS (ADR 0007).
 - [x] Menor privilegio de los autores y sandbox de tareas (2026-10-18, ADR 0006 y 0005): el código de un notebook corre con el menor privilegio entre el lector y sus autores sin
       revisar (banner + «Confiar en esta versión» por usuario y hash, auditado; edición, ejecución y tareas `notebook` de jobs, que fallan cerradas hasta
       `duct notebook approve`); tareas `python`/`notebook` de jobs, workers de UDF Python y el protocolo `notebook` en bubblewrap (`[sandbox] mode|jobs|udf|shell|notebooks`,
       `shell` opt-in, `sandbox:`/`writable:` por tarea). Evidencia: `TestNotebooksAuthorTrust`, `TestNotebookJobGuard`, `TestJobSandbox`,
       `core/contract/v1/sandbox`, `TestPythonSandboxed*`. La CLI `duct notebook` queda sin sandbox a propósito (ADR 0006).
-- [ ] Notebooks, residuales (2026-10-18): un origen por notebook (hoy uno para todos); la regla de autores compara roles, no permisos (dos roles no admin
-      piden confianza aunque uno contenga al otro); UDFs ejecutables (`functions/*.toml`) sin bubblewrap; UDF/notebooks conservan la red (proxy de consultas por socket Unix).
+- [ ] Notebooks, residuales (2026-12-22): un origen por notebook (hoy uno para todos); UDFs ejecutables (`functions/*.toml`) sin bubblewrap;
+      UDF/notebooks conservan la red (proxy de consultas por socket Unix). Cerrado: la regla de autores ahora compara permisos efectivos
+      (`duct_grants`, `duct_row_filters`, `duct_masks`, con `duct_admin` como tope; contención conservadora por igualdad normalizada).
+      Evidencia: `TestRolePermsContains`, `TestEvaluateAuthorsPermissionLattice`, `TestNotebooksAuthorTrust`,
+      `TestNotebooksSandboxWriteIsAttributed`, `TestNotebookJobGuard`.
 - [ ] Subir a DuckDB 2.0 (despriorizado por el usuario).
