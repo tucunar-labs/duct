@@ -496,6 +496,69 @@ func TestCacheKeyIsPerRoleAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestDashboardGrants(t *testing.T) {
+	files := map[string]string{
+		"abierto.yaml":  dashYAML,
+		"finanzas.yaml": "title: Finanzas\ngrants: [finance, exec]\ncharts: [{id: total, type: kpi, measures: [ingresos]}]\n",
+	}
+	mkEnv := func(role string) *dashEnv {
+		t.Helper()
+		dir := t.TempDir()
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sem := &fakeSem{snapshot: "7"}
+		cfg := appConfig{rowLimit: 1000, queryTimeout: 5 * time.Second, sessionTTL: time.Hour, dashboardsDir: dir}
+		srv := httptest.NewServer(newApp(sem, &fakeAuth{role: role}, cfg).routes())
+		t.Cleanup(srv.Close)
+		jar, _ := cookiejar.New(nil)
+		c := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		e := &env{t: t, srv: srv, q: &sem.fakeQ, c: c}
+		e.login()
+		return &dashEnv{env: e, sem: sem, dir: dir}
+	}
+
+	// analyst: sees abierto, does not see finanzas, gets 403 before any semantic query.
+	analyst := mkEnv("analyst")
+	if _, body := analyst.get("/dashboards"); !strings.Contains(body, `href="/dashboards/abierto"`) || strings.Contains(body, `href="/dashboards/finanzas"`) {
+		t.Errorf("analyst list: %s", body)
+	}
+	if _, body := analyst.get("/catalog"); !strings.Contains(body, `href="/dashboards/abierto"`) || strings.Contains(body, `href="/dashboards/finanzas"`) {
+		t.Errorf("analyst catalog: %s", body)
+	}
+	tok := analyst.csrfToken()
+	before := len(analyst.sem.calls())
+	if resp, _ := analyst.get("/dashboards/finanzas"); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("analyst GET finanzas: got %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := analyst.data("finanzas", map[string]any{"cross": "{}", "ev": ""}, tok); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("analyst POST finanzas/data: got %d, want 403", resp.StatusCode)
+	}
+	if got := len(analyst.sem.calls()); got != before {
+		t.Errorf("denied role triggered %d semantic queries", got-before)
+	}
+
+	// finance and duct_admin: listed and served (page + data).
+	for _, role := range []string{"finance", "duct_admin"} {
+		e := mkEnv(role)
+		if _, body := e.get("/dashboards"); !strings.Contains(body, `href="/dashboards/finanzas"`) || !strings.Contains(body, `href="/dashboards/abierto"`) {
+			t.Errorf("%s list missing dashboard", role)
+		}
+		if _, body := e.get("/catalog"); !strings.Contains(body, `href="/dashboards/finanzas"`) {
+			t.Errorf("%s catalog missing finanzas", role)
+		}
+		if resp, _ := e.get("/dashboards/finanzas"); resp.StatusCode != http.StatusOK {
+			t.Errorf("%s GET finanzas: got %d, want 200", role, resp.StatusCode)
+		}
+		tok := e.csrfToken()
+		if resp, body := e.data("finanzas", map[string]any{"cross": "{}", "ev": ""}, tok); resp.StatusCode != http.StatusOK || specs(t, body)["total"].Error != "" {
+			t.Errorf("%s POST finanzas/data: %d %s", role, resp.StatusCode, body)
+		}
+	}
+}
+
 func TestDashboardRoleWithoutAccess(t *testing.T) {
 	e := newDashEnv(t, map[string]string{"ventas.yaml": dashYAML}, false)
 	tok := e.csrfToken()

@@ -37,7 +37,10 @@
   the server prefers it over `sql`. Results have sticky headers, type badges, per-cell/per-row
   copy, CSV export and an error panel with `Lx:Cy` when the engine reports a position. Worksheets
   and history are client-side only.
-- **Dashboards:** the YAML is re-read on every request (edit and reload). Charts never run SQL: they call the
+- **Dashboards:** the YAML is re-read on every request (edit and reload). Optional top-level `grants`
+  restricts visibility to the listed roles (empty/omitted allows every authenticated role; `duct_admin`
+  always has access); hidden from `/dashboards` and `/catalog`, 403 on `GET /dashboards/{name}` and
+  `POST .../data` before any query runs. Charts never run SQL: they call the
   OPTIONAL `contract.SemanticQuerier` of the QueryHandler (`SemanticQuery` as the session identity,
   `LakeSnapshot`); without it (or without a model) every chart shows an error panel. `POST .../data` gets
   the Datastar signals (`f_<filter>`, `cross`, `ev`), rebuilds the state from the YAML (the browser never

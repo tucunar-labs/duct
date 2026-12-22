@@ -191,8 +191,13 @@ Pendientes conocidos para v0.2:
       `TestE2EWebConsole`, capturas en `~/.cache/duct-ui-shots/` (Chromium, sin errores de consola/CSP).
       Falta: borrar usuarios/roles desde la web, editar jobs, logs completos por tarea, estado en vivo
       en la lista.
-- [ ] Dashboards: caché compartida entre procesos (hoy en memoria), exportar a imagen/PDF, dashboards
-      por rol (`grants` sobre el YAML), parámetros en la URL (filtros compartibles), alertas sobre un gráfico.
+- [ ] Dashboards: caché compartida entre procesos (hoy en memoria), exportar a imagen/PDF,
+      parámetros en la URL (filtros compartibles), alertas sobre un gráfico.
+      Cerrado (2026-12-22): dashboards por rol (`grants` en `dashboards/*.yaml` y `specs/dashboard.schema.json`;
+      vacío/omitido permite a todos los roles autenticados, `duct_admin` siempre tiene acceso; listado en
+      `/dashboards` y `/catalog`, 403 en `GET /dashboards/{name}` y `POST .../data` antes de consultar;
+      columna `grants:` en `duct dashboard list`). Evidencia: `core/dashboards` (`TestDashboardGrants`,
+      `TestSchema`), `modules/web` (`TestDashboardGrants`), `cmd/duct` (`TestDashboardLint`, `TestE2EDashboards`).
 
 ## Pendiente (sin orden aún)
 

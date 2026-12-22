@@ -268,7 +268,7 @@ func sigStrings(v any) []string {
 
 // ---- handlers ----
 
-func (a *app) dashboardLinks() ([]dashLink, error) {
+func (a *app) dashboardLinks(role string) ([]dashLink, error) {
 	if a.cfg.dashboardsDir == "" {
 		return nil, nil
 	}
@@ -278,6 +278,9 @@ func (a *app) dashboardLinks() ([]dashLink, error) {
 	}
 	var out []dashLink
 	for _, d := range ok {
+		if !d.Allowed(role) {
+			continue
+		}
 		out = append(out, dashLink{Name: d.Name, Title: d.Title, Description: d.Description, Charts: len(d.Charts)})
 	}
 	for name, e := range bad {
@@ -288,7 +291,7 @@ func (a *app) dashboardLinks() ([]dashLink, error) {
 }
 
 func (a *app) dashList(w http.ResponseWriter, r *http.Request, sess session) {
-	links, err := a.dashboardLinks()
+	links, err := a.dashboardLinks(sess.who.Role)
 	msg, status := "", http.StatusOK
 	if err != nil {
 		slog.Warn("web: dashboards", "err", err)
@@ -320,6 +323,10 @@ func (a *app) dashView(w http.ResponseWriter, r *http.Request, sess session) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(status)
 		_ = dashboardsPage(a.page(sess, "Dashboards", "dashboards"), nil, err.Error()).Render(r.Context(), w)
+		return
+	}
+	if !d.Allowed(sess.who.Role) {
+		a.forbidden(w, r, sess, "Tu rol no tiene acceso a este dashboard.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.queryTimeout)
@@ -411,6 +418,10 @@ func (a *app) dashData(w http.ResponseWriter, r *http.Request, sess session) {
 	d, status, err := a.loadDashboard(r.PathValue("name"))
 	if err != nil {
 		http.Error(w, err.Error(), status)
+		return
+	}
+	if !d.Allowed(sess.who.Role) {
+		http.Error(w, "sin acceso a este dashboard", http.StatusForbidden)
 		return
 	}
 	sig := map[string]any{}
