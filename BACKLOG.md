@@ -145,7 +145,16 @@ Pendientes conocidos para v0.2:
       y activo/activo con un lease por (regla, clave) en el estado de Duct. Evidencia:
       `TestTracker*`, `TestAlertsHysteresisAndReminders`, `TestAlertsSilences`, `TestAlertsActiveActive`
       (SQLite, dos instancias) y `test/integration` `TestAlertsActiveActive` (Postgres + Kafka, `kill -9`).
-- [ ] Streaming: Avro/Protobuf con registry, métricas, DLQ por tipo incompatible.
+- [x] Streaming: DLQ por tipo incompatible y métricas operativas (2026-12-22, ADR 0003):
+      `on_type_error: fail|dlq` (por defecto `fail`) en `streams/*.yaml` y `specs/stream.schema.json`;
+      `DecodeForTable` valida valores contra `DESCRIBE` (bool, enteros con rango, float/double/decimal,
+      date, timestamp, uuid, json con `jsonText` para strings JSON) y desvía solo las filas inválidas a
+      `bronze.<tabla>_rejects` en la misma transacción. Métricas nuevas:
+      `duct_stream_dlq_total{stream,reason}`, `duct_stream_skipped_total`,
+      `duct_stream_retries_total`, `duct_stream_batch_duration_seconds`. `Writer.Run` ahora devuelve
+      `nil` cuando `ctx` se cancela durante un reintento. Evidencia: `TestDecodeForTableTypes`,
+      `TestSchemaMatchesConfig`, `TestStreamDLQAndMetrics`, `TestStreamTypeErrorFailStallsAndRetries`.
+- [ ] Streaming: Avro/Protobuf con registry.
 
 ## v0.3 — Orquestación, contratos, semántica (2026-10-07)
 

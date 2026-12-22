@@ -40,5 +40,10 @@ Estado: aceptada (2026-10-02; streaming 2026-10-03)
 - Bento → Kafka: Duct no embebe la salida Kafka de Bento (`source-bento` solo enlaza `pure` e
   `io`, sin Kafka); para APIs en streaming se corre Bento con `output: kafka_franz` (o
   cualquier productor) hacia el topic.
-- Pendiente: Avro/Protobuf con registry, `max_interval` adaptativo, particiones con DLQ por
-  tipo incompatible, métricas.
+- Implementado (2026-12-22): `on_type_error: fail|dlq` (por defecto `fail`) en `streams/*.yaml`.
+  Con `dlq`, `DecodeForTable` valida cada campo no nulo contra `DESCRIBE` de la tabla destino y
+  desvía solo las filas incompatibles a `bronze.<tabla>_rejects` en la misma transacción, dejando
+  entrar el resto del lote. Métricas operativas agregadas: `duct_stream_dlq_total{stream,reason}`,
+  `duct_stream_skipped_total`, `duct_stream_retries_total` y
+  `duct_stream_batch_duration_seconds`.
+- Pendiente: Avro/Protobuf con registry, `max_interval` adaptativo.

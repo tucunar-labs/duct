@@ -58,6 +58,30 @@ func (t Table) Exists(ctx context.Context, tx contract.Tx) (bool, error) {
 	return v != "" && v != "0", err
 }
 
+// Describe returns the existing column types of t keyed by lower-case column
+// name. If t does not exist yet it returns nil, nil.
+func (t Table) Describe(ctx context.Context, tx contract.Tx) (map[string]string, error) {
+	exists, err := t.Exists(ctx, tx)
+	if err != nil || !exists {
+		return nil, err
+	}
+	st, err := tx.Query(ctx, "SELECT column_name, column_type FROM (DESCRIBE "+t.SQL()+")")
+	if err != nil {
+		return nil, err
+	}
+	defer st.Release()
+	out := map[string]string{}
+	for st.Next() {
+		rec := st.RecordBatch()
+		for i := range int(rec.NumRows()) {
+			name := strings.ToLower(strings.Clone(rec.Column(0).ValueStr(i)))
+			typ := strings.Clone(rec.Column(1).ValueStr(i))
+			out[name] = typ
+		}
+	}
+	return out, st.Err()
+}
+
 // Land writes the decoded batch into t inside tx. The batch must have been
 // registered as the transaction's input (Transactor.InTx): this stages it in
 // a temporary table, creates the target on first use or adds the columns it

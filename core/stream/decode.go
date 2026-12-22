@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -25,10 +26,17 @@ const (
 	ColIngested  = "_ingested_at" // now() of the landing transaction
 )
 
-// Reject is a message that is not a JSON object.
+// Reject reasons reported in metrics.
+const (
+	RejectInvalidJSON  = "invalid_json"
+	RejectTypeMismatch = "type_mismatch"
+)
+
+// Reject is a message diverted to <target>_rejects.
 type Reject struct {
-	Rec Record
-	Err string
+	Rec    Record
+	Err    string
+	Reason string
 }
 
 // Decoded is a micro-batch ready to land.
@@ -109,6 +117,222 @@ func text(v any) string {
 	return string(b)
 }
 
+// jsonText encodes any JSON value as valid JSON text for JSON-typed columns
+// (so a JSON string like "hello" becomes "\"hello\"" instead of bare hello).
+func jsonText(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return text(v)
+	}
+	return string(b)
+}
+
+func jsonTypeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "bool"
+	case json.Number:
+		return "number"
+	case string:
+		return "string"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	}
+	return fmt.Sprintf("%T", v)
+}
+
+func baseDuckDBType(t string) string {
+	u := strings.ToUpper(strings.TrimSpace(t))
+	if i := strings.IndexByte(u, '('); i >= 0 {
+		u = strings.TrimSpace(u[:i])
+	}
+	return u
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := range 36 {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// targetKind maps an existing DuckDB column type to the Arrow kind used when
+// staging compatible JSON values. ok is false for types left to normal inference.
+func targetKind(colType string) (kind, bool) {
+	switch baseDuckDBType(colType) {
+	case "BOOLEAN", "BOOL", "LOGICAL":
+		return kBool, true
+	case "TINYINT", "INT1", "SMALLINT", "INT2", "SHORT", "INTEGER", "INT4", "INT", "SIGNED",
+		"BIGINT", "INT8", "LONG", "UTINYINT", "USMALLINT", "UINTEGER":
+		return kInt, true
+	case "UBIGINT", "HUGEINT", "INT128", "UHUGEINT", "UINT128", "DECIMAL", "NUMERIC", "DATE", "UUID",
+		"VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "NVARCHAR":
+		return kString, true
+	case "FLOAT", "FLOAT4", "REAL", "DOUBLE", "FLOAT8":
+		return kFloat, true
+	case "TIMESTAMP", "DATETIME", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE",
+		"TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_TZ":
+		return kTime, true
+	case "JSON":
+		return kJSON, true
+	}
+	return kNull, false
+}
+
+func checkTargetType(col string, v any, colType string) error {
+	base := baseDuckDBType(colType)
+	mismatch := func() error {
+		return fmt.Errorf("incompatible type for column %q: got %s, target is %s", col, jsonTypeName(v), colType)
+	}
+	checkIntRange := func(lo, hi int64) error {
+		n, ok := v.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		iv, err := n.Int64()
+		if err != nil {
+			return fmt.Errorf("incompatible type for column %q: %s is not a valid %s", col, n.String(), colType)
+		}
+		if iv < lo || iv > hi {
+			return fmt.Errorf("incompatible type for column %q: integer %d out of range for %s", col, iv, colType)
+		}
+		return nil
+	}
+	checkUintRange := func(hi uint64) error {
+		n, ok := v.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		uv, err := strconv.ParseUint(n.String(), 10, 64)
+		if err != nil {
+			return fmt.Errorf("incompatible type for column %q: %s is not a valid %s", col, n.String(), colType)
+		}
+		if uv > hi {
+			return fmt.Errorf("incompatible type for column %q: integer %d out of range for %s", col, uv, colType)
+		}
+		return nil
+	}
+	switch base {
+	case "BOOLEAN", "BOOL", "LOGICAL":
+		if _, ok := v.(bool); !ok {
+			return mismatch()
+		}
+	case "TINYINT", "INT1":
+		return checkIntRange(math.MinInt8, math.MaxInt8)
+	case "SMALLINT", "INT2", "SHORT":
+		return checkIntRange(math.MinInt16, math.MaxInt16)
+	case "INTEGER", "INT4", "INT", "SIGNED":
+		return checkIntRange(math.MinInt32, math.MaxInt32)
+	case "BIGINT", "INT8", "LONG":
+		return checkIntRange(math.MinInt64, math.MaxInt64)
+	case "UTINYINT":
+		return checkUintRange(math.MaxUint8)
+	case "USMALLINT":
+		return checkUintRange(math.MaxUint16)
+	case "UINTEGER":
+		return checkUintRange(math.MaxUint32)
+	case "UBIGINT":
+		return checkUintRange(math.MaxUint64)
+	case "HUGEINT", "INT128":
+		n, ok := v.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		if !allDigits(strings.TrimPrefix(n.String(), "-")) {
+			return fmt.Errorf("incompatible type for column %q: %s is not a valid %s", col, n.String(), colType)
+		}
+	case "UHUGEINT", "UINT128":
+		n, ok := v.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		if !allDigits(n.String()) {
+			return fmt.Errorf("incompatible type for column %q: %s is not a valid %s", col, n.String(), colType)
+		}
+	case "FLOAT", "FLOAT4", "REAL":
+		n, ok := v.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		f, err := strconv.ParseFloat(n.String(), 32)
+		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return fmt.Errorf("incompatible type for column %q: %s is not a valid %s", col, n.String(), colType)
+		}
+	case "DOUBLE", "FLOAT8":
+		n, ok := v.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		f, err := n.Float64()
+		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return fmt.Errorf("incompatible type for column %q: %s is not a valid %s", col, n.String(), colType)
+		}
+	case "DECIMAL", "NUMERIC":
+		if _, ok := v.(json.Number); !ok {
+			return mismatch()
+		}
+	case "DATE":
+		s, ok := v.(string)
+		if !ok {
+			return mismatch()
+		}
+		if len(s) != 10 {
+			return fmt.Errorf("incompatible type for column %q: %q is not a valid DATE", col, s)
+		}
+		if _, err := time.Parse("2006-01-02", s); err != nil {
+			return fmt.Errorf("incompatible type for column %q: %q is not a valid DATE", col, s)
+		}
+	case "TIMESTAMP", "DATETIME", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE",
+		"TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_TZ":
+		s, ok := v.(string)
+		if !ok {
+			return mismatch()
+		}
+		if !isTimestamp(s) {
+			return fmt.Errorf("incompatible type for column %q: %q is not a valid %s", col, s, colType)
+		}
+	case "UUID":
+		s, ok := v.(string)
+		if !ok {
+			return mismatch()
+		}
+		if !isUUID(s) {
+			return fmt.Errorf("incompatible type for column %q: %q is not a valid UUID", col, s)
+		}
+	case "JSON", "VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "NVARCHAR":
+		// Any valid JSON value can be encoded into JSON or VARCHAR.
+	}
+	return nil
+}
+
 func reserved(name string) bool {
 	return name == ColIngested || strings.HasPrefix(name, "_kafka_")
 }
@@ -162,6 +386,14 @@ type row struct {
 // any other mix falls back to text. A field that is null in every message
 // of the batch gets no column. Invalid messages become Rejects.
 func Decode(recs []Record, mem memory.Allocator) (*Decoded, error) {
+	return DecodeForTable(recs, nil, mem)
+}
+
+// DecodeForTable behaves like Decode, and when targetTypes (lower-case column
+// name -> DuckDB column_type) is non-empty, validates every non-null field
+// against existing table columns so incompatible rows become Rejects with
+// Reason RejectTypeMismatch instead of poisoning the whole batch.
+func DecodeForTable(recs []Record, targetTypes map[string]string, mem memory.Allocator) (*Decoded, error) {
 	if mem == nil {
 		mem = memory.DefaultAllocator
 	}
@@ -171,13 +403,31 @@ func Decode(recs []Record, mem memory.Allocator) (*Decoded, error) {
 	kinds := map[string]kind{}
 	for _, r := range recs {
 		if len(bytes.TrimSpace(r.Value)) == 0 {
-			out.Rejects = append(out.Rejects, Reject{r, "empty message"})
+			out.Rejects = append(out.Rejects, Reject{Rec: r, Err: "empty message", Reason: RejectInvalidJSON})
 			continue
 		}
 		keys, vals, err := decodeObject(r.Value)
 		if err != nil {
-			out.Rejects = append(out.Rejects, Reject{r, err.Error()})
+			out.Rejects = append(out.Rejects, Reject{Rec: r, Err: err.Error(), Reason: RejectInvalidJSON})
 			continue
+		}
+		if len(targetTypes) > 0 {
+			var typeErr error
+			for _, k := range keys {
+				if reserved(k) || vals[k] == nil {
+					continue
+				}
+				if ct, ok := targetTypes[strings.ToLower(k)]; ok {
+					if err := checkTargetType(k, vals[k], ct); err != nil {
+						typeErr = err
+						break
+					}
+				}
+			}
+			if typeErr != nil {
+				out.Rejects = append(out.Rejects, Reject{Rec: r, Err: typeErr.Error(), Reason: RejectTypeMismatch})
+				continue
+			}
 		}
 		rows = append(rows, row{r, keys, vals})
 		for _, k := range keys {
@@ -186,6 +436,17 @@ func Decode(recs []Record, mem memory.Allocator) (*Decoded, error) {
 			}
 			if _, seen := kinds[k]; !seen {
 				order = append(order, k)
+			}
+			if len(targetTypes) > 0 {
+				if ct, ok := targetTypes[strings.ToLower(k)]; ok {
+					if vals[k] == nil {
+						continue
+					}
+					if tk, mapped := targetKind(ct); mapped {
+						kinds[k] = tk
+						continue
+					}
+				}
 			}
 			kinds[k] = merge(kinds[k], kindOf(vals[k]))
 		}
@@ -274,7 +535,9 @@ func appendValue(b array.Builder, k kind, v any) error {
 			return err
 		}
 		b.(*array.TimestampBuilder).Append(arrow.Timestamp(t.UnixMicro()))
-	default: // kString, kJSON
+	case kJSON:
+		b.(*array.StringBuilder).Append(jsonText(v))
+	default: // kString
 		b.(*array.StringBuilder).Append(text(v))
 	}
 	return nil

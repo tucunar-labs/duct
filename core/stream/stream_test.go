@@ -20,24 +20,26 @@ func TestParseDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Target != "bronze.sensors" || c.Format != "json" || c.Batch.MaxRows != DefaultMaxRows ||
-		c.Batch.MaxInterval != time.Second || c.Group != "duct-stream-sensors" || c.Start != "earliest" || c.Window != 0 {
+		c.Batch.MaxInterval != time.Second || c.Group != "duct-stream-sensors" || c.Start != "earliest" || c.Window != 0 ||
+		c.OnTypeError != OnTypeErrorFail {
 		t.Fatalf("config = %+v", c)
 	}
-	c, err = Parse([]byte("name: s\ntopic: t\ntarget: bronze.lecturas\nbatch: {max_rows: 10, max_interval: 250ms}\nwindow: 10m\nstart: latest\ninline_rows: 500\n"))
-	if err != nil || c.Batch.MaxInterval != 250*time.Millisecond || c.Window != 10*time.Minute || c.Table() != "lecturas" || c.InlineRows != 500 {
+	c, err = Parse([]byte("name: s\ntopic: t\ntarget: bronze.lecturas\nbatch: {max_rows: 10, max_interval: 250ms}\nwindow: 10m\nstart: latest\ninline_rows: 500\non_type_error: dlq\n"))
+	if err != nil || c.Batch.MaxInterval != 250*time.Millisecond || c.Window != 10*time.Minute || c.Table() != "lecturas" || c.InlineRows != 500 || c.OnTypeError != OnTypeErrorDLQ {
 		t.Fatalf("config = %+v err %v", c, err)
 	}
 }
 
 func TestParseErrors(t *testing.T) {
 	for name, y := range map[string]string{
-		"no topic":   "name: s\n",
-		"bad target": "name: s\ntopic: t\ntarget: silver.x\n",
-		"format":     "name: s\ntopic: t\nformat: avro\n",
-		"unknown":    "name: s\ntopic: t\nbogus: 1\n",
-		"start":      "name: s\ntopic: t\nstart: middle\n",
-		"negative":   "name: s\ntopic: t\nbatch: {max_rows: -1}\n",
-		"name":       "name: Bad-Name\ntopic: t\n",
+		"no topic":      "name: s\n",
+		"bad target":    "name: s\ntopic: t\ntarget: silver.x\n",
+		"format":        "name: s\ntopic: t\nformat: avro\n",
+		"unknown":       "name: s\ntopic: t\nbogus: 1\n",
+		"start":         "name: s\ntopic: t\nstart: middle\n",
+		"negative":      "name: s\ntopic: t\nbatch: {max_rows: -1}\n",
+		"name":          "name: Bad-Name\ntopic: t\n",
+		"on_type_error": "name: s\ntopic: t\non_type_error: ignore\n",
 	} {
 		if _, err := Parse([]byte(y)); err == nil {
 			t.Errorf("%s: expected an error", name)
@@ -141,8 +143,80 @@ func TestDecodeKeepsFieldOrder(t *testing.T) {
 
 func TestDecodeAllRejected(t *testing.T) {
 	d, err := Decode([]Record{rec(0, `x`)}, nil)
-	if err != nil || d.Rec != nil || len(d.Rejects) != 1 {
+	if err != nil || d.Rec != nil || len(d.Rejects) != 1 || d.Rejects[0].Reason != RejectInvalidJSON {
 		t.Fatalf("%+v %v", d, err)
+	}
+}
+
+func TestDecodeForTableTypes(t *testing.T) {
+	schema := map[string]string{
+		"id":     "VARCHAR",
+		"temp":   "DOUBLE",
+		"tiny":   "TINYINT",
+		"count":  "INTEGER",
+		"f32":    "FLOAT",
+		"ok":     "BOOLEAN",
+		"ts":     "TIMESTAMP WITH TIME ZONE",
+		"d":      "DATE",
+		"amount": "DECIMAL(10,2)",
+		"u":      "UUID",
+		"meta":   "JSON",
+	}
+	d, err := DecodeForTable([]Record{
+		rec(0, `{"id":"s1","TEMP":20,"tiny":127,"count":5,"f32":1.5,"ok":true,"ts":"2026-10-07T12:00:00Z","d":"2026-10-07","amount":12.34,"u":"550e8400-e29b-41d4-a716-446655440000","meta":"hello","extra":"ok"}`),
+		rec(1, `{"id":"s2","temp":21.5,"tiny":null,"count":6,"ok":false,"meta":{"a":1}}`),
+		rec(2, `{"id":"bad_temp","temp":"hot","ghost":"nope"}`),
+		rec(3, `{"id":"bad_tiny","tiny":128}`),
+		rec(4, `{"id":"bad_count","count":1.5}`),
+		rec(5, `{"id":"bad_f32","f32":1e40}`),
+		rec(6, `{"id":"bad_ok","ok":"yes"}`),
+		rec(7, `{"id":"bad_ts","ts":"not-a-timestamp"}`),
+		rec(8, `{"id":"bad_date","d":"2026-99-99"}`),
+		rec(9, `{"id":"bad_dec","amount":"12.34"}`),
+		rec(10, `{"id":"bad_uuid","u":"not-a-uuid"}`),
+		rec(11, `{"id":"bad_overflow","temp":1e309}`),
+		rec(12, `not json`),
+	}, schema, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Rec.Release()
+	if d.Rec.NumRows() != 2 {
+		t.Fatalf("rows = %d, want 2 (rejects=%+v)", d.Rec.NumRows(), d.Rejects)
+	}
+	if len(d.Rejects) != 11 {
+		t.Fatalf("rejects = %d, want 11: %+v", len(d.Rejects), d.Rejects)
+	}
+	for i := range 10 {
+		if d.Rejects[i].Reason != RejectTypeMismatch {
+			t.Errorf("reject[%d] offset %d reason = %q, want %q", i, d.Rejects[i].Rec.Offset, d.Rejects[i].Reason, RejectTypeMismatch)
+		}
+		if !strings.Contains(d.Rejects[i].Err, "incompatible type for column") {
+			t.Errorf("reject[%d] unexpected error: %q", i, d.Rejects[i].Err)
+		}
+	}
+	if d.Rejects[10].Reason != RejectInvalidJSON {
+		t.Errorf("reject[10] reason = %q, want %q", d.Rejects[10].Reason, RejectInvalidJSON)
+	}
+	fields := map[string]string{}
+	for _, f := range d.Rec.Schema().Fields() {
+		fields[f.Name] = f.Type.String()
+	}
+	if _, leaked := fields["ghost"]; leaked {
+		t.Error("column from rejected row leaked into decoded batch")
+	}
+	if fields["TEMP"] != "float64" || fields["ok"] != "bool" || fields["count"] != "int64" || fields["ts"] != "timestamp[us, tz=UTC]" || fields["amount"] != "utf8" || fields["d"] != "utf8" || fields["u"] != "utf8" {
+		t.Errorf("unexpected field types: %v", fields)
+	}
+	if !d.JSONCols["meta"] {
+		t.Errorf("meta must be marked as JSON col: %v", d.JSONCols)
+	}
+	metaCol := d.Rec.Column(d.Rec.Schema().FieldIndices("meta")[0]).(*array.String)
+	if got := metaCol.Value(0); got != `"hello"` {
+		t.Errorf("json string value = %q, want %q", got, `"hello"`)
+	}
+	if got := metaCol.Value(1); got != `{"a":1}` {
+		t.Errorf("json object value = %q, want %q", got, `{"a":1}`)
 	}
 }
 

@@ -30,6 +30,9 @@ const BronzeSchema = "bronze"
 const (
 	DefaultMaxRows     = 5000
 	DefaultMaxInterval = time.Second
+
+	OnTypeErrorFail = "fail"
+	OnTypeErrorDLQ  = "dlq"
 )
 
 // Batch bounds one micro-batch: it is flushed when MaxRows messages are
@@ -59,6 +62,11 @@ type Config struct {
 	// Window is how much history `duct alerts` keeps in memory for this
 	// stream (a table named after the stream). Zero: alerts ignore the stream.
 	Window time.Duration `yaml:"window"`
+	// OnTypeError decides what happens when a JSON value has an incompatible
+	// type for an existing column of the target table: "fail" (default: retry
+	// and stall the stream until fixed) or "dlq" (route only the offending
+	// rows to <target>_rejects and land the rest of the batch).
+	OnTypeError string `yaml:"on_type_error"`
 
 	// File is the path the definition was read from (not part of the YAML).
 	File string `yaml:"-"`
@@ -115,6 +123,13 @@ func (c *Config) Validate() error {
 	}
 	if c.InlineRows < 0 || c.Window < 0 {
 		return errors.New("inline_rows and window cannot be negative")
+	}
+	switch c.OnTypeError {
+	case "":
+		c.OnTypeError = OnTypeErrorFail
+	case OnTypeErrorFail, OnTypeErrorDLQ:
+	default:
+		return fmt.Errorf("on_type_error %q must be %s or %s", c.OnTypeError, OnTypeErrorFail, OnTypeErrorDLQ)
 	}
 	return nil
 }

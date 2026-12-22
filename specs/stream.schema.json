@@ -23,6 +23,7 @@
     "group": {"description": "Kafka consumer group. Default: duct-stream-<name>.", "type": "string"},
     "start": {"description": "Where a group with no committed offset begins.", "enum": ["earliest", "latest"], "default": "earliest"},
     "inline_rows": {"description": "DuckLake data_inlining_row_limit for the bronze schema: micro-batches up to this many rows go to the catalog instead of a Parquet file each (`duct gc` flushes them).", "type": "integer", "minimum": 0},
-    "window": {"description": "How much history `duct alerts` keeps in memory for this stream (Go duration, e.g. 10m). Omitted: alerts ignore the stream.", "type": "string"}
+    "window": {"description": "How much history `duct alerts` keeps in memory for this stream (Go duration, e.g. 10m). Omitted: alerts ignore the stream.", "type": "string"},
+    "on_type_error": {"description": "Action when a JSON value is incompatible with an existing column type in the target table: fail (default, stall and retry) or dlq (divert offending rows to <target>_rejects).", "enum": ["fail", "dlq"], "default": "fail"}
   }
 }
