@@ -206,10 +206,11 @@ func (a *app) notebookView(w http.ResponseWriter, r *http.Request, sess session)
 	} else {
 		v.Mode, v.LockedBy = ses.Mode, ses.LockedBy
 		v.RunAs, v.RunAsRole, v.Authors, v.Hash, v.Trusted = ses.RunAs, ses.RunAsRole, ses.Authors, ses.Hash, ses.Trusted
-		if v.Src = a.ticketURL(r, sess, ses.Mode, name); v.Src == "" {
+		if src, origin := a.ticketURL(r, sess, ses.Mode, name); src == "" {
 			v.Err, status = "Los notebooks no tienen origen propio en este servidor: configura [serve.web] notebooks_listen (y notebooks_url tras un proxy).", http.StatusServiceUnavailable
 		} else {
-			w.Header().Set("Content-Security-Policy", consoleCSP("frame-src "+a.nbOrigin(r)+"; "))
+			v.Src = src
+			w.Header().Set("Content-Security-Policy", consoleCSP("frame-src "+origin+"; "))
 		}
 	}
 	if cm, err := c.NotebookComments(qctx, sess.who, name); err == nil {
@@ -325,6 +326,7 @@ func (a *app) notebookRename(w http.ResponseWriter, r *http.Request, sess sessio
 		a.nbDone(w, r, sess, back, err, "")
 		return
 	}
+	a.nbPool.remove(name)
 	a.redirectFlash(w, r, sess, "/notebooks/"+url.PathEscape(to), &flash{Kind: "ok", Msg: "Notebook renombrado a " + to + "."})
 }
 
@@ -341,6 +343,7 @@ func (a *app) notebookDelete(w http.ResponseWriter, r *http.Request, sess sessio
 		a.nbDone(w, r, sess, "/notebooks/"+url.PathEscape(name), err, "")
 		return
 	}
+	a.nbPool.remove(name)
 	a.redirectFlash(w, r, sess, "/notebooks", &flash{Kind: "ok", Msg: "Notebook " + name + " eliminado. Su historial se conserva."})
 }
 
@@ -434,93 +437,103 @@ func isNBPath(p string) bool { return strings.HasPrefix(p, "/nb/") }
 // checks below (websocket upgrades included) and by marimo's custom headers.
 // The browser's credentials never reach marimo.
 func (a *app) notebookProxy(w http.ResponseWriter, r *http.Request) {
-	mode, name := r.PathValue("mode"), r.PathValue("name")
-	var g grant
-	ok := false
-	if c, err := r.Cookie(nbCookie); err == nil {
-		g, ok = a.store.openGrant(nbGrant, c.Value)
-	}
-	now := a.store.now()
-	if ok {
-		ok = g.Mode == mode && g.Name == name && now.Before(time.Unix(g.SessExp, 0)) &&
-			now.Sub(time.Unix(g.Seen, 0)) <= a.store.idle && !a.store.revoked(g.Sid)
-	}
-	if !ok {
-		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") { // refused before the upgrade, like the notebook protocol
-			http.Error(w, "authentication required", http.StatusForbidden)
+	a.notebookProxyFor("")(w, r)
+}
+
+func (a *app) notebookProxyFor(onlyName string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		mode, name := r.PathValue("mode"), r.PathValue("name")
+		if (onlyName != "" && name != onlyName) || !a.nbHostAllowed(r, name) {
+			nbRejectNotFound(w, r)
 			return
 		}
-		http.Error(w, "authentication required: open the notebook from Duct", http.StatusUnauthorized)
-		return
-	}
-	if now.Sub(time.Unix(g.Seen, 0)) >= min(a.store.idle/4, time.Minute) {
-		g.Seen = now.Unix()
-		a.setNBCookie(w, r, g)
-	}
-	// Only the notebook's own pages and scripts may call it. The one cross-origin request
-	// allowed is the console's iframe navigating to it.
-	switch s := r.Header.Get("Sec-Fetch-Site"); s {
-	case "", "same-origin", "none":
-	case "same-site":
-		if r.Method != http.MethodGet || r.Header.Get("Sec-Fetch-Mode") != "navigate" || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
+		var g grant
+		ok := false
+		if c, err := r.Cookie(nbCookie); err == nil {
+			g, ok = a.store.openGrant(nbGrant, c.Value)
+		}
+		now := a.store.now()
+		if ok {
+			ok = g.Mode == mode && g.Name == name && nbGrantHostMatches(r, g) && now.Before(time.Unix(g.SessExp, 0)) &&
+				now.Sub(time.Unix(g.Seen, 0)) <= a.store.idle && !a.store.revoked(g.Sid)
+		}
+		if !ok {
+			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") { // refused before the upgrade, like the notebook protocol
+				http.Error(w, "authentication required", http.StatusForbidden)
+				return
+			}
+			http.Error(w, "authentication required: open the notebook from Duct", http.StatusUnauthorized)
+			return
+		}
+		if now.Sub(time.Unix(g.Seen, 0)) >= min(a.store.idle/4, time.Minute) {
+			g.Seen = now.Unix()
+			a.setNBCookie(w, r, g)
+		}
+		// Only the notebook's own pages and scripts may call it. The one cross-origin request
+		// allowed is the console's iframe navigating to it.
+		switch s := r.Header.Get("Sec-Fetch-Site"); s {
+		case "", "same-origin", "none":
+		case "same-site":
+			if r.Method != http.MethodGet || r.Header.Get("Sec-Fetch-Mode") != "navigate" || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
+				http.Error(w, "cross-site request rejected", http.StatusForbidden)
+				return
+			}
+		default:
 			http.Error(w, "cross-site request rejected", http.StatusForbidden)
 			return
 		}
-	default:
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	if o := r.Header.Get("Origin"); o != "" {
-		if u, err := url.Parse(o); err != nil || u.Host != r.Host {
-			http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+		if o := r.Header.Get("Origin"); o != "" {
+			if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+				http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+				return
+			}
+		}
+		c, avail := a.notebooksConsole()
+		if !avail {
+			http.Error(w, "notebooks not available", http.StatusNotFound)
 			return
 		}
-	}
-	c, avail := a.notebooksConsole()
-	if !avail {
-		http.Error(w, "notebooks not available", http.StatusNotFound)
-		return
-	}
-	ses, err := c.NotebookTarget(r.Context(), g.identity(), name, mode)
-	if err != nil {
-		code := nbStatus(err)
-		msg := nbMessage(err)
-		if errors.Is(err, contract.ErrNotebookNotFound) {
-			msg = "no hay un proceso de este notebook para tu usuario: ábrelo desde Duct"
+		ses, err := c.NotebookTarget(r.Context(), g.identity(), name, mode)
+		if err != nil {
+			code := nbStatus(err)
+			msg := nbMessage(err)
+			if errors.Is(err, contract.ErrNotebookNotFound) {
+				msg = "no hay un proceso de este notebook para tu usuario: ábrelo desde Duct"
+			}
+			http.Error(w, msg, code)
+			return
 		}
-		http.Error(w, msg, code)
-		return
+		anc := safeOrigin(g.Anc)
+		if anc == "" {
+			anc = "'none'"
+		}
+		w.Header().Set("Content-Security-Policy", nbCSP+anc)
+		target := &url.URL{Scheme: "http", Host: ses.Target}
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(target)
+				h := pr.Out.Header
+				h.Del("Cookie")
+				h.Del("Authorization")
+				h.Del("Referer")
+				h.Set("Authorization", ses.Auth)
+				if h.Get("Origin") != "" {
+					h.Set("Origin", target.String())
+				}
+				pr.Out.Host = target.Host
+			},
+			ModifyResponse: func(resp *http.Response) error {
+				for _, k := range []string{"Set-Cookie", "Content-Security-Policy", "X-Frame-Options", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials"} {
+					resp.Header.Del(k)
+				}
+				return nil
+			},
+			FlushInterval: -1,
+			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+				slog.Warn("web: notebook proxy failed", "user", g.User, "notebook", name, "err", err)
+				http.Error(w, "el proceso del notebook no responde: reabre el notebook desde Duct", http.StatusBadGateway)
+			},
+		}
+		rp.ServeHTTP(w, r)
 	}
-	anc := safeOrigin(g.Anc)
-	if anc == "" {
-		anc = "'none'"
-	}
-	w.Header().Set("Content-Security-Policy", nbCSP+anc)
-	target := &url.URL{Scheme: "http", Host: ses.Target}
-	rp := &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			h := pr.Out.Header
-			h.Del("Cookie")
-			h.Del("Authorization")
-			h.Del("Referer")
-			h.Set("Authorization", ses.Auth)
-			if h.Get("Origin") != "" {
-				h.Set("Origin", target.String())
-			}
-			pr.Out.Host = target.Host
-		},
-		ModifyResponse: func(resp *http.Response) error {
-			for _, k := range []string{"Set-Cookie", "Content-Security-Policy", "X-Frame-Options", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials"} {
-				resp.Header.Del(k)
-			}
-			return nil
-		},
-		FlushInterval: -1,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			slog.Warn("web: notebook proxy failed", "user", g.User, "notebook", name, "err", err)
-			http.Error(w, "el proceso del notebook no responde: reabre el notebook desde Duct", http.StatusBadGateway)
-		},
-	}
-	rp.ServeHTTP(w, r)
 }

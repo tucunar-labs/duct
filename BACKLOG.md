@@ -288,9 +288,16 @@ Pendientes conocidos para v0.2:
       `duct notebook approve`); tareas `python`/`notebook` de jobs, workers de UDF Python y el protocolo `notebook` en bubblewrap (`[sandbox] mode|jobs|udf|shell|notebooks`,
       `shell` opt-in, `sandbox:`/`writable:` por tarea). Evidencia: `TestNotebooksAuthorTrust`, `TestNotebookJobGuard`, `TestJobSandbox`,
       `core/contract/v1/sandbox`, `TestPythonSandboxed*`. La CLI `duct notebook` queda sin sandbox a propósito (ADR 0006).
-- [ ] Notebooks, residuales (2026-12-22): un origen por notebook (hoy uno para todos); UDFs ejecutables (`functions/*.toml`) sin bubblewrap;
+- [ ] Notebooks, residuales (2026-12-22): UDFs ejecutables (`functions/*.toml`) sin bubblewrap;
       UDF/notebooks conservan la red (proxy de consultas por socket Unix). Cerrado: la regla de autores ahora compara permisos efectivos
       (`duct_grants`, `duct_row_filters`, `duct_masks`, con `duct_admin` como tope; contención conservadora por igualdad normalizada).
       Evidencia: `TestRolePermsContains`, `TestEvaluateAuthorsPermissionLattice`, `TestNotebooksAuthorTrust`,
       `TestNotebooksSandboxWriteIsAttributed`, `TestNotebookJobGuard`.
+      Cerrado (2026-12-22): un origen por notebook sin DNS/TLS externo en modo loopback por defecto (un listener en puerto efímero
+      por notebook, `Host` sellado en ticket/cookie, rutas y tickets fijados a su notebook) y plantilla opcional
+      `notebooks_url = "https://{name}.nb.example.com"` con etiqueta DNS determinista sin colisiones (`nbHostLabel`).
+      Evidencia: `TestNBHostLabelAndParseNBURL`, `TestNotebookPerOriginLoopback`, `TestNotebookPerOriginTemplate`,
+      `TestNotebooksOrigin`, `TestNotebooksConsole`. Limitación: en loopback los navegadores no aíslan cookies por puerto
+      (en producción usar la plantilla wildcard en `notebooks_url`); con `notebooks_listen` explícito sin `{name}` se conserva el
+      origen compartido por compatibilidad.
 - [ ] Subir a DuckDB 2.0 (despriorizado por el usuario).

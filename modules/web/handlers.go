@@ -36,8 +36,10 @@ type appConfig struct {
 	minLoginTime  time.Duration // floor for failed-login latency
 	dashboardsDir string        // dashboards/*.yaml ("": none)
 	livePoll      time.Duration // how often a live run page refreshes (0: 1s)
-	nbURL         string        // public origin of the notebook listener (notebooks_url); "": derive it from the request
+	nbURL         string        // public origin or {name} template of the notebook listener (notebooks_url); "": derive it from the request
+	nbURLPerName  bool          // true when nbURL contains {name}
 	nbPort        string        // port of the notebook listener ("": notebooks are disabled)
+	nbPool        *nbPool       // optional per-notebook loopback listener pool
 }
 
 type app struct {
@@ -53,6 +55,8 @@ type app struct {
 	flash *flashes
 	// tickets remembers the notebook tickets already redeemed (single use).
 	tickets usedTickets
+	// nbPool serves each notebook on its own loopback port when enabled.
+	nbPool *nbPool
 }
 
 func newApp(q contract.QueryHandler, auth contract.AuthProvider, cfg appConfig) *app {
@@ -72,7 +76,7 @@ func newApp(q contract.QueryHandler, auth contract.AuthProvider, cfg appConfig) 
 	if err != nil { // keys are validated in Init; this only guards direct callers
 		panic("web: " + err.Error())
 	}
-	return &app{q: q, auth: auth, cfg: cfg, store: store, limit: newLoginLimiter(cfg.userMax, cfg.ipMax, cfg.lockout), assets: newAssets(), chartCache: newLRU(cacheEntries, cacheBytes), flash: newFlashes()}
+	return &app{q: q, auth: auth, cfg: cfg, store: store, limit: newLoginLimiter(cfg.userMax, cfg.ipMax, cfg.lockout), assets: newAssets(), chartCache: newLRU(cacheEntries, cacheBytes), flash: newFlashes(), nbPool: cfg.nbPool}
 }
 
 func (a *app) routes() http.Handler {

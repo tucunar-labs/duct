@@ -16,7 +16,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -39,8 +38,9 @@ func init() {
 //
 // Config keys (all optional): "notebooks_listen" (address of the separate origin that serves the
 // notebooks, default: the console's host with port+1, i.e. 127.0.0.1:8485; "off" disables notebooks),
-// "notebooks_url" (public origin of that listener, like "https://nb.example.com", for use behind a
-// proxy; give it a host name of its own, a sibling subdomain of the console's),
+// "notebooks_url" (public origin of that listener, like "https://nb.example.com", or a wildcard host
+// template like "https://{name}.nb.example.com" for one origin per notebook behind a proxy; when unset
+// and notebooks_listen is left at its loopback default, each notebook gets its own loopback port),
 // "listen" (address, default "127.0.0.1:8484";
 // "addr" is accepted as an alias; use port 0 for a random one, see Addr), "secure_cookies" (bool; default: set the Secure flag
 // when the request is HTTPS or X-Forwarded-Proto says so), "session_ttl"
@@ -61,6 +61,9 @@ type Web struct {
 	addr         string
 	nbLn         net.Listener // the notebook origin (nbauth.go); nil: notebooks are disabled
 	nbURL        string
+	nbURLPerName bool
+	nbPerOrigin  bool
+	nbPool       *nbPool
 	secure       *bool
 	sessionTTL   time.Duration
 	idleTimeout  time.Duration
@@ -149,23 +152,22 @@ func (w *Web) Init(_ context.Context, cfg contract.Config) error {
 // error; the derived default (the console's port + 1) only disables notebooks with a warning.
 func (w *Web) initNotebooks(cfg contract.Config, console net.Listener) error {
 	if s, ok := cfg["notebooks_url"].(string); ok && s != "" {
-		u, err := url.Parse(s)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
-			return fmt.Errorf("web: notebooks_url %q must look like https://nb.example.com", s)
+		tmpl, perName, err := parseNBURL(s)
+		if err != nil {
+			return err
 		}
-		if safeOrigin(u.Scheme+"://"+u.Host) == "" {
-			return fmt.Errorf("web: notebooks_url %q has characters not allowed in an origin", s)
-		}
-		w.nbURL = u.Scheme + "://" + u.Host
+		w.nbURL, w.nbURLPerName = tmpl, perName
 	}
-	addr, explicit := "", false
+	addr, explicit, host := "", false, ""
 	if s, ok := cfg["notebooks_listen"].(string); ok && s != "" {
 		if s == "off" {
 			return nil
 		}
 		addr, explicit = s, true
+		host, _, _ = net.SplitHostPort(s)
 	} else {
-		host, port, _ := net.SplitHostPort(console.Addr().String())
+		var port string
+		host, port, _ = net.SplitHostPort(console.Addr().String())
 		if _, reqPort, err := net.SplitHostPort(w.addr); err == nil && reqPort != "0" {
 			p, _ := strconv.Atoi(port)
 			port = strconv.Itoa(p + 1)
@@ -183,6 +185,10 @@ func (w *Web) initNotebooks(cfg contract.Config, console net.Listener) error {
 		return nil
 	}
 	w.nbLn = ln
+	if w.nbURL == "" && !explicit && isLoopbackHost(host) {
+		w.nbPerOrigin = true
+		w.nbPool = newNBPool(host, context.Background())
+	}
 	return nil
 }
 
@@ -254,12 +260,15 @@ func (w *Web) Handlers(h contract.QueryHandler, auth contract.AuthProvider) (con
 		rowLimit: limit, queryTimeout: timeout, sessionTTL: ttl, secure: w.secure,
 		idleTimeout: w.idleTimeout, keys: w.keys, trustProxy: w.trustProxy,
 		userMax: w.userMax, ipMax: w.ipMax, lockout: w.lockout, minLoginTime: 200 * time.Millisecond, dashboardsDir: w.dashDir,
-		nbURL: w.nbURL,
+		nbURL: w.nbURL, nbURLPerName: w.nbURLPerName, nbPool: w.nbPool,
 	}
 	if w.nbLn != nil {
 		_, cfg.nbPort, _ = net.SplitHostPort(w.nbLn.Addr().String())
 	}
 	a := newApp(h, auth, cfg)
+	if w.nbPerOrigin {
+		return a.routes(), nbHeaders(http.NotFoundHandler())
+	}
 	return a.routes(), a.nbRoutes()
 }
 
@@ -269,14 +278,23 @@ func (w *Web) Serve(ctx context.Context, h contract.QueryHandler, auth contract.
 	if ln == nil {
 		return errors.New("web: Serve before Init")
 	}
+	baseCtx := context.WithoutCancel(ctx)
+	if w.nbPool != nil {
+		w.nbPool.setBaseContext(baseCtx)
+	}
 	console, nbHandler := w.Handlers(h, auth)
 	newSrv := func(h http.Handler) *http.Server {
-		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) }}
+		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return baseCtx }}
 	}
 	srvs := map[*http.Server]net.Listener{newSrv(console): ln}
 	if w.nbLn != nil {
-		if w.nbURL == "" {
-			slog.Warn("web: the notebook origin shares the console's host name (cookies ignore ports): fine to try out, but set notebooks_url to a host name of its own in production")
+		switch {
+		case w.nbPerOrigin:
+			slog.Warn("web: each notebook uses its own loopback port (cookies ignore ports): fine locally, but set notebooks_url to https://{name}.nb.example.com in production")
+		case w.nbURL == "":
+			slog.Warn("web: the notebook origin shares the console's host name (cookies ignore ports): fine to try out, but set notebooks_url to a host name of its own (or https://{name}.nb.example.com) in production")
+		case !w.nbURLPerName:
+			slog.Warn("web: all notebooks share one origin; set notebooks_url to a template like https://{name}.nb.example.com for per-notebook isolation")
 		}
 		srvs[newSrv(nbHandler)] = w.nbLn
 	}
@@ -297,6 +315,9 @@ func (w *Web) Serve(ctx context.Context, h contract.QueryHandler, auth contract.
 			_ = srv.Close()
 		}
 	}
+	if w.nbPool != nil {
+		w.nbPool.close(shutdownCtx)
+	}
 	for range srvs {
 		select {
 		case <-done:
@@ -309,6 +330,11 @@ func (w *Web) Serve(ctx context.Context, h contract.QueryHandler, auth contract.
 // Close implements contract.Module: it releases the listener if Serve never
 // ran (or already stopped); closing twice is fine.
 func (w *Web) Close() error {
+	if w.nbPool != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		w.nbPool.close(ctx)
+	}
 	if w.nbLn != nil {
 		_ = w.nbLn.Close()
 	}

@@ -140,8 +140,7 @@ HTML/JS de un notebook (los residuales están al final).
 
 **Residuales (2026-10-18)**
 - ~~El código de un editor corre con el token de quien lo ejecuta.~~ Resuelto el mismo día: «Menor privilegio de los autores» abajo.
-- **Todos los notebooks comparten el origen del notebook**: el JS de un notebook podría hablar con el proceso de otro notebook que la víctima tenga
-  abierto (la cookie es por ruta, no un límite de seguridad frente a JS del mismo origen). Un origen por notebook queda pendiente.
+- ~~**Todos los notebooks comparten el origen del notebook.**~~ Resuelto (2026-12-22): en modo loopback por defecto (sin `notebooks_url` ni `notebooks_listen` explícito), cada notebook recibe su propio listener en un puerto efímero (`nbPool`), con el `Host` sellado en ticket y cookie y rutas fijadas a ese notebook (404 para otro nombre, 403/401 para tickets/cookies/Origin cruzados); la cookie sigue sin aislarse por puerto en loopback. Tras un proxy, `notebooks_url = "https://{name}.nb.example.com"` habilita un subdominio por notebook (etiqueta DNS determinista sin colisiones, RFC 1123) sobre un solo listener. Un `notebooks_listen` explícito o una `notebooks_url` sin `{name}` conservan el origen compartido por compatibilidad.
 - El editor puede cambiar cualquier `notebooks/*.py` (montaje de la carpeta): se registra como versión «externa» del historial, pero el candado por archivo
   no lo impide.
 - ~~Tareas `notebook`/`python`/`shell` de jobs y workers de UDF Python sin bubblewrap.~~ Resuelto: ver abajo (shell queda opt-in).
@@ -210,7 +209,7 @@ token de un `duct_admin` cuando este lo abre o lo ejecuta. Regla, evaluada en ca
 
 **Residuales (2026-12-22):** la confianza es ciega para un visor (no ve el código, solo un editor ve el diff); un guardado de un usuario del mismo rol cuenta como revisión aunque no leyera todo;
 una ventana de ≤ 2 s entre un cambio hecho desde un sandbox de edición y su atribución (la apertura atribuye antes de decidir, el job no: ahí manda el último
-registro); el archivo puede cambiar entre la comprobación de un job y el arranque de la tarea; el resto de los residuales de arriba (red compartida, un origen para todos los notebooks).
+registro); el archivo puede cambiar entre la comprobación de un job y el arranque de la tarea; el resto de los residuales de arriba (red compartida; en loopback las cookies no se aíslan por puerto aunque cada notebook tenga su propio puerto).
 - Evidencia: `TestNotebooksAuthorTrust` (analista edita y admin abre: token y banner del analista, `Confiar` pasa al rol del admin y queda auditado, una edición nueva lo revoca,
   mismo rol corre como él mismo, rol no comparable debe confiar, un guardado del admin es revisión), `TestNotebooksSandboxWriteIsAttributed`, `TestNotebookJobGuard` (tarea
   `notebook` modificada por un no admin después de la aprobación: `duct jobs run` falla cerrado y `duct notebook approve` la libera), `TestJobSandbox` (tarea `python` sin
