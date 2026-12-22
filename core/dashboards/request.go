@@ -36,7 +36,7 @@ func (d *Dashboard) Request(c *Chart, st State) (contract.SemanticRequest, error
 		req.Order = append(req.Order, contract.SemanticOrder{By: s.By, Desc: s.Desc})
 	}
 	for _, w := range c.Where {
-		req.Filters = append(req.Filters, contract.SemanticFilter{Field: w.Field, Op: w.Op, Value: w.Value})
+		req.Filters = append(req.Filters, contract.SemanticFilter{Field: w.Field, Metric: w.Metric, Op: w.Op, Value: w.Value})
 	}
 	for i := range d.Filters {
 		f := &d.Filters[i]

@@ -105,7 +105,7 @@ func lintDashboardFile(path string, model *semantic.Model) error {
 	return d.Check(func(r contract.SemanticRequest) error {
 		req := semantic.Request{Dims: r.Dims, Measures: r.Measures, Limit: r.Limit}
 		for _, f := range r.Filters {
-			req.Filters = append(req.Filters, semantic.Filter{Field: f.Field, Op: f.Op, Value: f.Value})
+			req.Filters = append(req.Filters, semantic.Filter{Field: f.Field, Metric: f.Metric, Op: f.Op, Value: f.Value})
 		}
 		for _, o := range r.Order {
 			req.Order = append(req.Order, semantic.Order{By: o.By, Desc: o.Desc})

@@ -111,11 +111,14 @@ type Sort struct {
 }
 
 // Condition is a static filter of a chart (the structured filter of
-// query_metrics; never SQL).
+// query_metrics; never SQL). Set Field to filter rows (WHERE) or Metric to
+// filter groups by a metric value (HAVING; like/not_like do not apply); never
+// both.
 type Condition struct {
-	Field string `yaml:"field"`
-	Op    string `yaml:"op"`
-	Value any    `yaml:"value"`
+	Field  string `yaml:"field"`
+	Metric string `yaml:"metric"`
+	Op     string `yaml:"op"`
+	Value  any    `yaml:"value"`
 }
 
 // Layout places a chart on the 12-column grid. X and Y are optional (auto
@@ -341,8 +344,23 @@ func validateChart(c *Chart, where string) []error {
 		add("limit must be between 0 and %d", MaxLimit)
 	}
 	for _, w := range c.Where {
-		if w.Field == "" || w.Op == "" {
-			add("where needs field and op")
+		hasField := strings.TrimSpace(w.Field) != ""
+		hasMetric := strings.TrimSpace(w.Metric) != ""
+		switch {
+		case hasField && hasMetric:
+			add("where: set field or metric, not both")
+		case !hasField && !hasMetric:
+			add("where needs field or metric")
+		}
+		if strings.TrimSpace(w.Op) == "" {
+			add("where needs op")
+			continue
+		}
+		if hasMetric {
+			switch strings.ToLower(strings.TrimSpace(w.Op)) {
+			case "like", "not_like":
+				add("where on metric %q: %s only applies to fields", w.Metric, w.Op)
+			}
 		}
 	}
 	l := c.Layout
