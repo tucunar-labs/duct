@@ -277,10 +277,11 @@ func (w *webConsole) postSignals(path string, signals map[string]any) (int, stri
 	return resp.StatusCode, string(out)
 }
 
-// nbBrowser is a browser on the notebook origin: its own cookie jar, entered with the
+// nbBrowser is a browser on a notebook's origin: its own cookie jar, entered with the
 // ticket the console page puts in its iframe.
 type nbBrowser struct {
 	t    *testing.T
+	addr string
 	base string
 	c    *http.Client
 }
@@ -289,8 +290,17 @@ var iframeSrc = regexp.MustCompile(`<iframe src="([^"]+)"`)
 
 func newNBBrowser(t *testing.T, addr string) *nbBrowser {
 	jar, _ := cookiejar.New(nil)
-	return &nbBrowser{t: t, base: "http://" + addr, c: &http.Client{Jar: jar, Timeout: 60 * time.Second,
+	return &nbBrowser{t: t, addr: addr, base: "http://" + addr, c: &http.Client{Jar: jar, Timeout: 60 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+func nbAddrOf(t *testing.T, src string) string {
+	t.Helper()
+	u, err := url.Parse(src)
+	if err != nil || u.Host == "" || u.Path != "/nb-auth" {
+		t.Fatalf("unexpected iframe src %q (%v)", src, err)
+	}
+	return u.Host
 }
 
 // ticketOf opens the console page of a notebook and returns the iframe address (the ticket URL) and the page.
@@ -307,14 +317,15 @@ func ticketOf(t *testing.T, w *webConsole, name, query string) (src, page string
 	return html.UnescapeString(m[1]), body
 }
 
-// enter opens a notebook as the console does and redeems the ticket in a fresh browser on the notebook origin.
+// enter opens a notebook as the console does and redeems the ticket in a fresh browser on the notebook's own origin.
 func (s *nbServer) enter(t *testing.T, w *webConsole, name, query string) (*nbBrowser, string) {
 	t.Helper()
 	src, page := ticketOf(t, w, name, query)
-	if !strings.HasPrefix(src, "http://"+s.nb+"/nb-auth?t=") {
-		t.Fatalf("iframe src = %s, want the notebook origin %s", src, s.nb)
+	addr := nbAddrOf(t, src)
+	if addr == s.web {
+		t.Fatalf("notebook %s shares the console origin %s", name, s.web)
 	}
-	b := newNBBrowser(t, s.nb)
+	b := newNBBrowser(t, addr)
 	resp, err := b.c.Get(src)
 	if err != nil {
 		t.Fatal(err)
@@ -424,8 +435,9 @@ func TestNotebooksConsole(t *testing.T) {
 	})
 
 	t.Run("proxy auth", func(t *testing.T) {
+		nbAddr := nviewer.addr
 		// No cookie: 401 for http, 403 before the upgrade for the websocket.
-		resp, err := http.Get("http://" + s.nb + "/nb/run/hello/")
+		resp, err := http.Get("http://" + nbAddr + "/nb/run/hello/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -434,14 +446,14 @@ func TestNotebooksConsole(t *testing.T) {
 			t.Errorf("http without cookie: %d", resp.StatusCode)
 		}
 		for _, path := range []string{"/nb/run/hello/ws?session_id=a", "/nb/edit/hello/ws", "/nb/run/hello/ws_sync"} {
-			if c, _ := wsGet(t, s.nb, path, nil); c != 403 {
+			if c, _ := wsGet(t, nbAddr, path, nil); c != 403 {
 				t.Errorf("ws %s without cookie: %d, want 403", path, c)
 			}
-			if c, _ := wsGet(t, s.nb, path, map[string]string{"Cookie": "duct_nb=forged"}); c != 403 {
+			if c, _ := wsGet(t, nbAddr, path, map[string]string{"Cookie": "duct_nb=forged"}); c != 403 {
 				t.Errorf("ws %s forged cookie: %d, want 403", path, c)
 			}
 			// the console's session cookie is not a credential of the notebook origin
-			if c, _ := wsGet(t, s.nb, path, map[string]string{"Cookie": nadie.cookie()}); c != 403 {
+			if c, _ := wsGet(t, nbAddr, path, map[string]string{"Cookie": nadie.cookie()}); c != 403 {
 				t.Errorf("ws %s with the console cookie: %d, want 403", path, c)
 			}
 		}
@@ -450,19 +462,19 @@ func TestNotebooksConsole(t *testing.T) {
 		if ck == "" {
 			t.Fatal("the notebook browser has no cookie")
 		}
-		if c, _ := wsGet(t, s.nb, "/nb/run/hello/ws", map[string]string{"Cookie": ck, "Origin": "http://evil.example"}); c != 403 {
+		if c, _ := wsGet(t, nbAddr, "/nb/run/hello/ws", map[string]string{"Cookie": ck, "Origin": "http://evil.example"}); c != 403 {
 			t.Errorf("cross-origin ws: %d, want 403", c)
 		}
 		// With the cookie it reaches the process (which only accepts marimo's password).
-		c, frame := wsGet(t, s.nb, "/nb/run/hello/ws", map[string]string{"Cookie": ck, "Origin": "http://" + s.nb})
+		c, frame := wsGet(t, nbAddr, "/nb/run/hello/ws", map[string]string{"Cookie": ck, "Origin": "http://" + nbAddr})
 		if c != 101 || frame != "hello-from-kernel" {
 			t.Errorf("authenticated ws: %d %q", c, frame)
 		}
-		// The cookie is for one notebook and one mode.
-		if c, _ := wsGet(t, s.nb, "/nb/run/other/ws", map[string]string{"Cookie": ck, "Origin": "http://" + s.nb}); c != 403 {
-			t.Errorf("ws of another notebook with this cookie: %d, want 403", c)
+		// The origin is pinned to hello (404 for another notebook) and the cookie is for one mode.
+		if c, _ := wsGet(t, nbAddr, "/nb/run/other/ws", map[string]string{"Cookie": ck, "Origin": "http://" + nbAddr}); c != 404 {
+			t.Errorf("ws of another notebook on hello's origin: %d, want 404", c)
 		}
-		if c, _ := wsGet(t, s.nb, "/nb/edit/hello/ws", map[string]string{"Cookie": ck, "Origin": "http://" + s.nb}); c != 403 {
+		if c, _ := wsGet(t, nbAddr, "/nb/edit/hello/ws", map[string]string{"Cookie": ck, "Origin": "http://" + nbAddr}); c != 403 {
 			t.Errorf("ws of the edit mode with a run cookie: %d, want 403", c)
 		}
 		// The browser's credentials and the process's headers do not cross.
@@ -991,7 +1003,7 @@ func TestNotebooksMarimo(t *testing.T) {
 	if code, body, hdr := anaRun.get("/nb/run/clientes/"); code != 200 || !strings.Contains(body, "marimo") || !strings.Contains(hdr.Get("Content-Security-Policy"), "frame-ancestors http://"+s.web) {
 		t.Fatalf("marimo through the proxy: %d %.200s", code, body)
 	}
-	if code := wsHold(t, s.nb, "/nb/run/clientes/ws?session_id=ana1", map[string]string{"Cookie": anaRun.cookie("/nb/run/clientes/ws"), "Origin": "http://" + s.nb}, 6*time.Second); code != 101 {
+	if code := wsHold(t, anaRun.addr, "/nb/run/clientes/ws?session_id=ana1", map[string]string{"Cookie": anaRun.cookie("/nb/run/clientes/ws"), "Origin": "http://" + anaRun.addr}, 6*time.Second); code != 101 {
 		t.Fatalf("ana ws: %d", code)
 	}
 	got := next("ana's run")
@@ -1017,7 +1029,7 @@ func TestNotebooksMarimo(t *testing.T) {
 		t.Error("a run-mode notebook wrote into the notebooks dir")
 	}
 	jefaRun, _ := s.enter(t, jefa, "clientes", "?mode=run")
-	if code := wsHold(t, s.nb, "/nb/run/clientes/ws?session_id=jefa1", map[string]string{"Cookie": jefaRun.cookie("/nb/run/clientes/ws"), "Origin": "http://" + s.nb}, 6*time.Second); code != 101 {
+	if code := wsHold(t, jefaRun.addr, "/nb/run/clientes/ws?session_id=jefa1", map[string]string{"Cookie": jefaRun.cookie("/nb/run/clientes/ws"), "Origin": "http://" + jefaRun.addr}, 6*time.Second); code != 101 {
 		t.Fatalf("jefa ws: %d", code)
 	}
 	if rows := fmt.Sprint(next("jefa's run")["rows"]); !strings.Contains(rows, "Beto") || !strings.Contains(rows, "11.111.111-1") {
@@ -1031,7 +1043,7 @@ func TestNotebooksMarimo(t *testing.T) {
 	if code, _, _ := nadieRun.get("/nb/edit/clientes/"); code != 401 {
 		t.Errorf("viewer edit proxy: %d", code)
 	}
-	if c, _ := wsGet(t, s.nb, "/nb/edit/clientes/ws?session_id=x", map[string]string{"Cookie": nadieRun.cookie("/nb/run/clientes/ws"), "Origin": "http://" + s.nb}); c != 403 {
+	if c, _ := wsGet(t, nadieRun.addr, "/nb/edit/clientes/ws?session_id=x", map[string]string{"Cookie": nadieRun.cookie("/nb/run/clientes/ws"), "Origin": "http://" + nadieRun.addr}); c != 403 {
 		t.Errorf("viewer edit websocket: %d", c)
 	}
 
@@ -1051,7 +1063,7 @@ func TestNotebooksMarimo(t *testing.T) {
 	if code, body, _ := anaEdit.get("/nb/edit/clientes/"); code != 200 || !strings.Contains(body, "marimo") {
 		t.Fatalf("edit mode through the proxy: %d", code)
 	}
-	if c := wsHold(t, s.nb, "/nb/edit/clientes/ws?session_id=ed1", map[string]string{"Cookie": anaEdit.cookie("/nb/edit/clientes/ws"), "Origin": "http://" + s.nb}, 8*time.Second); c != 101 {
+	if c := wsHold(t, anaEdit.addr, "/nb/edit/clientes/ws?session_id=ed1", map[string]string{"Cookie": anaEdit.cookie("/nb/edit/clientes/ws"), "Origin": "http://" + anaEdit.addr}, 8*time.Second); c != 101 {
 		t.Errorf("edit websocket: %d", c)
 	}
 	select { // marimo edit runs the notebook when it opens: its notebooks dir is writable
@@ -1100,15 +1112,25 @@ func TestNotebooksOrigin(t *testing.T) {
 		}
 	}
 	src, page := ticketOf(t, ana, "hello", "")
+	helloAddr := nbAddrOf(t, src)
+	if helloAddr == s.web {
+		t.Fatalf("hello shares the console origin %s", s.web)
+	}
 	_, _, hdr := ana.get("/notebooks/hello")
-	if csp := hdr.Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src http://"+s.nb+";") || !strings.Contains(csp, "frame-ancestors 'none'") {
+	if csp := hdr.Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src http://"+helloAddr+";") || !strings.Contains(csp, "frame-ancestors 'none'") {
 		t.Errorf("the notebook page's CSP: %s", csp)
 	}
 	if !strings.Contains(page, "Notebook hello") {
 		t.Error("iframe missing")
 	}
+	// a second notebook gets its own distinct origin
+	writeFile(t, filepath.Join(s.root, "notebooks", "second.py"), "import marimo\n\napp = marimo.App()\n")
+	b2, _ := s.enter(t, ana, "second", "")
+	if b2.addr == helloAddr || b2.addr == s.web {
+		t.Fatalf("second notebook origin = %q (hello=%q console=%q)", b2.addr, helloAddr, s.web)
+	}
 	// the ticket opens once
-	b1 := newNBBrowser(t, s.nb)
+	b1 := newNBBrowser(t, helloAddr)
 	for i, want := range []int{303, 403} {
 		resp, err := b1.c.Get(src)
 		if err != nil {
@@ -1122,8 +1144,26 @@ func TestNotebooksOrigin(t *testing.T) {
 	if code, body, _ := b1.get("/nb/edit/hello/index"); code != 200 || !strings.Contains(body, "kernel edit hello") {
 		t.Errorf("notebook through its origin: %d %q", code, body)
 	}
+	// each notebook origin refuses the other notebook's path, cookie and Origin
+	if code, _, _ := b1.get("/nb/edit/second/index"); code != 404 {
+		t.Errorf("hello origin serving second notebook: %d, want 404", code)
+	}
+	anon2 := newNBBrowser(t, b2.addr)
+	reqCross, _ := http.NewRequest("GET", b2.base+"/nb/edit/second/index", http.NoBody)
+	reqCross.Header.Set("Cookie", b1.cookie("/nb/edit/hello/index"))
+	if resp, err := anon2.c.Do(reqCross); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Errorf("hello cookie on second origin: %d, want 401", resp.StatusCode)
+		}
+	}
+	if c, _ := wsGet(t, b2.addr, "/nb/edit/second/ws", map[string]string{"Cookie": b2.cookie("/nb/edit/second/ws"), "Origin": "http://" + helloAddr}); c != 403 {
+		t.Errorf("cross-notebook Origin header on second ws: %d, want 403", c)
+	}
 	// the console's cookie is not a credential on the notebook origin, and the notebook origin has no console
-	anon := newNBBrowser(t, s.nb)
+	anon := newNBBrowser(t, helloAddr)
 	req, _ := http.NewRequest("GET", anon.base+"/nb/edit/hello/index", http.NoBody)
 	req.Header.Set("Cookie", ana.cookie())
 	resp, err := anon.c.Do(req)
@@ -1156,7 +1196,7 @@ func TestNotebooksOrigin(t *testing.T) {
 	if code, _, _ := b1.get("/nb/edit/hello/index"); code != 401 {
 		t.Errorf("notebook cookie after the console logout: %d, want 401", code)
 	}
-	if c, _ := wsGet(t, s.nb, "/nb/edit/hello/ws", map[string]string{"Cookie": b1.cookie("/nb/edit/hello/ws"), "Origin": "http://" + s.nb}); c != 403 {
+	if c, _ := wsGet(t, helloAddr, "/nb/edit/hello/ws", map[string]string{"Cookie": b1.cookie("/nb/edit/hello/ws"), "Origin": "http://" + helloAddr}); c != 403 {
 		t.Errorf("websocket after the console logout: %d, want 403", c)
 	}
 }

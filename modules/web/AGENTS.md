@@ -63,7 +63,10 @@
   Everything comes through the OPTIONAL `contract.NotebooksConsole` (`core/notebooks` does the authorization — editor roles,
   admin-only delete, the per-file lock — and `core/governance` audits). The marimo process is NOT served from the console's
   origin: `nbauth.go` runs a second listener (`notebooks_listen`, default console port+1, `off` disables; `notebooks_url` = its
-  public origin behind a proxy, ideally a sibling subdomain) with only `GET /nb-auth` and `/nb/{mode}/{name}/...`. The page mints a
+  public origin behind a proxy, or a wildcard template like `https://{name}.nb.example.com` for one subdomain per notebook via
+  `nbHostLabel`) with only `GET /nb-auth` and `/nb/{mode}/{name}/...`. When `notebooks_url` is unset and `notebooks_listen` is left
+  at its loopback default, `nbPool` allocates a dedicated loopback port per notebook so each notebook has its own origin (the base
+  listener answers 404); the expected `Host` is sealed into the ticket and cookie. The page mints a
   single-use 30 s ticket (sealed with the session key, purpose `ticket`) that the iframe redeems for a `duct_nb` cookie (HttpOnly,
   Strict, path = the notebook, purpose `cookie`, idle-limited, ends with the console session and its logout). The proxy
   (`httputil.ReverseProxy`, http AND websocket) takes only that cookie (never `duct_session`), refuses cross-site

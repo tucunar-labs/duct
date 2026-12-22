@@ -35,10 +35,10 @@ func (f *nbFixture) consoleReq() *http.Request {
 // ticket mints a ticket the way the console page does and returns its path+query on the notebook origin.
 func (f *nbFixture) ticket(t *testing.T, mode, name string) string {
 	t.Helper()
-	src := f.a.ticketURL(f.consoleReq(), f.sess, mode, name)
+	src, origin := f.a.ticketURL(f.consoleReq(), f.sess, mode, name)
 	u, err := url.Parse(src)
-	if err != nil || u.Host != "127.0.0.1:8485" || u.Path != "/nb-auth" {
-		t.Fatalf("ticket url %q (%v)", src, err)
+	if err != nil || origin != "http://127.0.0.1:8485" || u.Host != "127.0.0.1:8485" || u.Path != "/nb-auth" {
+		t.Fatalf("ticket url %q origin %q (%v)", src, origin, err)
 	}
 	return u.RequestURI()
 }
@@ -239,5 +239,275 @@ func TestConsoleRefusesCrossOriginReads(t *testing.T) {
 	}
 	if code := do("GET", map[string]string{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate"}); code != http.StatusOK {
 		t.Errorf("same-site navigation: %d", code)
+	}
+}
+
+func TestNBHostLabelAndParseNBURL(t *testing.T) {
+	// Distinct notebook names must never collide even when they differ only by case or _ vs -.
+	seen := map[string]string{}
+	names := []string{"hello", "Hello", "a_b", "a-b", "A_B", "nb", "_", strings.Repeat("a", 64), strings.Repeat("a", 63) + "b"}
+	for _, n := range names {
+		lbl := nbHostLabel(n)
+		if len(lbl) == 0 || len(lbl) > 63 || strings.HasPrefix(lbl, "-") || strings.HasSuffix(lbl, "-") || strings.ContainsAny(lbl, "_ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+			t.Errorf("invalid DNS label for %q: %q (len=%d)", n, lbl, len(lbl))
+		}
+		if prev, dup := seen[lbl]; dup {
+			t.Errorf("DNS label collision: %q and %q both mapped to %q", prev, n, lbl)
+		}
+		seen[lbl] = n
+	}
+	first := nbHostLabel("hello")
+	second := nbHostLabel("hello")
+	if first != second {
+		t.Error("nbHostLabel is not deterministic")
+	}
+
+	// Valid plain and template URLs.
+	for _, tc := range []struct {
+		in      string
+		want    string
+		perName bool
+	}{
+		{"https://nb.example.com", "https://nb.example.com", false},
+		{"https://nb.example.com/", "https://nb.example.com", false},
+		{"https://{name}.nb.example.com", "https://{name}.nb.example.com", true},
+		{"https://nb-{name}.example.com:8443/", "https://nb-{name}.example.com:8443", true},
+		{"http://{name}.localhost:8485", "http://{name}.localhost:8485", true},
+	} {
+		got, per, err := parseNBURL(tc.in)
+		if err != nil || got != tc.want || per != tc.perName {
+			t.Errorf("parseNBURL(%q) = (%q, %v, %v), want (%q, %v, nil)", tc.in, got, per, err, tc.want, tc.perName)
+		}
+	}
+	// Invalid URLs.
+	for _, bad := range []string{
+		"ftp://nb.example.com",
+		"https://{name}.{name}.example.com",
+		"https://nb.example.com/{name}",
+		"https://nb.example.com:{name}",
+		"https://user:{name}@nb.example.com",
+		"https://{name}.nb.example.com/path",
+		"https://{name}.nb.example.com?q=1",
+		"https://{name}.nb.example.com#frag",
+		"https://very-long-prefix-{name}.nb.example.com", // 17 + 49 = 66 > 63
+	} {
+		if got, per, err := parseNBURL(bad); err == nil {
+			t.Errorf("parseNBURL(%q) unexpectedly succeeded: (%q, %v)", bad, got, per)
+		}
+	}
+}
+
+func TestNotebookPerOriginLoopback(t *testing.T) {
+	var wmod Web
+	if err := wmod.Init(t.Context(), contract.Config{"listen": "127.0.0.1:0"}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wmod.Close() }()
+	if !wmod.nbPerOrigin || wmod.nbPool == nil {
+		t.Fatal("default loopback config must enable per-notebook origins")
+	}
+	if wmod.NotebooksAddr() == "" {
+		t.Fatal("NotebooksAddr should remain non-empty")
+	}
+	a := newApp(nil, nil, appConfig{
+		sessionTTL: 12 * time.Hour, idleTimeout: time.Hour,
+		nbPort: "8485", nbPool: wmod.nbPool, rowLimit: 10,
+	})
+	sess, _ := a.store.create(contract.Identity{User: "ana", Role: "analistas"})
+	consoleReq := httptest.NewRequest("GET", "http://"+wmod.Addr()+"/notebooks/alpha", http.NoBody)
+
+	srcA, originA := a.ticketURL(consoleReq, sess, "run", "alpha")
+	srcB, originB := a.ticketURL(consoleReq, sess, "run", "beta")
+	if originA == "" || originB == "" || originA == originB {
+		t.Fatalf("expected distinct notebook origins, got A=%q B=%q", originA, originB)
+	}
+	if _, again := a.ticketURL(consoleReq, sess, "run", "alpha"); again != originA {
+		t.Errorf("same notebook should reuse its origin: %q vs %q", again, originA)
+	}
+	uA, _ := url.Parse(srcA)
+	uB, _ := url.Parse(srcB)
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// Ticket for alpha must NOT redeem on beta's origin (and must NOT be burned).
+	resp, err := client.Get(originB + uA.RequestURI())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("alpha ticket on beta origin: %d, want 403", resp.StatusCode)
+	}
+	// Ticket for alpha STILL redeems on alpha's own origin.
+	resp, err = client.Get(srcA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckA := ""
+	for _, c := range resp.Cookies() {
+		if c.Name == nbCookie {
+			ckA = c.Name + "=" + c.Value
+		}
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || ckA == "" {
+		t.Fatalf("alpha ticket on alpha origin: %d cookie=%q", resp.StatusCode, ckA)
+	}
+
+	// Base listener serves 404 when per-origin mode is active.
+	_, baseNB := wmod.Handlers(nil, nil)
+	rw := httptest.NewRecorder()
+	baseNB.ServeHTTP(rw, httptest.NewRequest("GET", "http://"+wmod.NotebooksAddr()+"/nb/run/alpha/", http.NoBody))
+	if rw.Code != http.StatusNotFound {
+		t.Errorf("base listener in per-origin mode: %d, want 404", rw.Code)
+	}
+
+	// Origin A refuses paths for notebook B (404 with strict CSP).
+	req, _ := http.NewRequest("GET", originA+"/nb/run/beta/x", http.NoBody)
+	req.Header.Set("Cookie", ckA)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Errorf("alpha origin serving beta path: %d csp=%q", resp.StatusCode, resp.Header.Get("Content-Security-Policy"))
+	}
+
+	// Alpha's cookie replayed on origin B for /nb/run/alpha/ is rejected (404).
+	req, _ = http.NewRequest("GET", originB+"/nb/run/alpha/x", http.NoBody)
+	req.Header.Set("Cookie", ckA)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("beta origin serving alpha path: %d, want 404", resp.StatusCode)
+	}
+
+	// Alpha's cookie replayed on origin B for /nb/run/beta/ is rejected (401 HTTP, 403 WS).
+	req, _ = http.NewRequest("GET", originB+"/nb/run/beta/x", http.NoBody)
+	req.Header.Set("Cookie", ckA)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("alpha cookie on beta: %d, want 401", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("GET", originB+"/nb/run/beta/ws", http.NoBody)
+	req.Header.Set("Cookie", ckA)
+	req.Header.Set("Upgrade", "websocket")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("alpha cookie WS on beta: %d, want 403", resp.StatusCode)
+	}
+
+	// Redeem beta's ticket on beta's origin, verify cross-origin call from origin A is rejected (403).
+	resp, err = client.Get(srcB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckB := ""
+	for _, c := range resp.Cookies() {
+		if c.Name == nbCookie {
+			ckB = c.Name + "=" + c.Value
+		}
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || ckB == "" {
+		t.Fatalf("beta ticket on beta origin: %d cookie=%q", resp.StatusCode, ckB)
+	}
+	_ = uB
+	req, _ = http.NewRequest("GET", originB+"/nb/run/beta/x", http.NoBody)
+	req.Header.Set("Cookie", ckB)
+	req.Header.Set("Origin", originA)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("cross-origin request from alpha to beta: %d, want 403", resp.StatusCode)
+	}
+
+	// Removing alpha closes its listener cleanly.
+	a.nbPool.remove("alpha")
+	if _, err := client.Get(originA + "/nb/run/alpha/"); err == nil {
+		t.Error("expected alpha listener to be closed after remove")
+	}
+}
+
+func TestNotebookPerOriginTemplate(t *testing.T) {
+	tmpl, perName, err := parseNBURL("https://{name}.nb.example.com")
+	if err != nil || !perName {
+		t.Fatalf("parseNBURL failed: %v (perName=%v)", err, perName)
+	}
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	a := newApp(nil, nil, appConfig{
+		sessionTTL: 12 * time.Hour, idleTimeout: time.Hour,
+		nbURL: tmpl, nbURLPerName: true, rowLimit: 10,
+	})
+	a.store.now = func() time.Time { return now }
+	sess, _ := a.store.create(contract.Identity{User: "ana", Role: "analistas"})
+	consoleReq := httptest.NewRequest("GET", "https://duct.example.com/notebooks/alpha", http.NoBody)
+
+	srcA, originA := a.ticketURL(consoleReq, sess, "edit", "alpha")
+	_, originB := a.ticketURL(consoleReq, sess, "edit", "beta")
+	if originA == originB {
+		t.Fatalf("expected distinct template origins, both %q", originA)
+	}
+	uA, err := url.Parse(srcA)
+	if err != nil || uA.Scheme != "https" || uA.Host != originHost(originA) {
+		t.Fatalf("unexpected ticket URL %q", srcA)
+	}
+	hostA, hostB := originHost(originA), originHost(originB)
+	h := a.nbRoutes()
+
+	// Wrong host cannot redeem alpha's ticket (403, ticket not consumed).
+	rw := httptest.NewRecorder()
+	h.ServeHTTP(rw, httptest.NewRequest("GET", "https://"+hostB+uA.RequestURI(), http.NoBody))
+	if rw.Code != http.StatusForbidden {
+		t.Errorf("wrong host ticket redeem: %d, want 403", rw.Code)
+	}
+	// Right host (case-insensitive) redeems it.
+	rw = httptest.NewRecorder()
+	h.ServeHTTP(rw, httptest.NewRequest("GET", "https://"+strings.ToUpper(hostA)+uA.RequestURI(), http.NoBody))
+	if rw.Code != http.StatusSeeOther {
+		t.Fatalf("right host ticket redeem: %d", rw.Code)
+	}
+	ckA := nbCookieOf(t, rw)
+	ck := ckA.Name + "=" + ckA.Value
+
+	// Right host reaches handler (404 "notebooks not available" because q == nil).
+	r := httptest.NewRequest("GET", "https://"+hostA+"/nb/edit/alpha/x", http.NoBody)
+	r.Header.Set("Cookie", ck)
+	rw = httptest.NewRecorder()
+	h.ServeHTTP(rw, r)
+	if rw.Code != http.StatusNotFound || !strings.Contains(rw.Body.String(), "notebooks not available") {
+		t.Errorf("right host proxy: %d %q", rw.Code, rw.Body.String())
+	}
+	// Alpha path on beta host returns 404 (not served there at all).
+	r = httptest.NewRequest("GET", "https://"+hostB+"/nb/edit/alpha/x", http.NoBody)
+	r.Header.Set("Cookie", ck)
+	rw = httptest.NewRecorder()
+	h.ServeHTTP(rw, r)
+	if rw.Code != http.StatusNotFound || strings.Contains(rw.Body.String(), "notebooks not available") {
+		t.Errorf("alpha path on beta host: %d %q", rw.Code, rw.Body.String())
+	}
+	// Explicit single notebooks_listen with a plain notebooks_url keeps shared origin behavior.
+	var wmod Web
+	if err := wmod.Init(t.Context(), contract.Config{"listen": "127.0.0.1:0", "notebooks_url": "https://{name}.nb.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wmod.Close() }()
+	if !wmod.nbURLPerName || wmod.nbPerOrigin {
+		t.Errorf("template mode flags: nbURLPerName=%v nbPerOrigin=%v", wmod.nbURLPerName, wmod.nbPerOrigin)
 	}
 }
