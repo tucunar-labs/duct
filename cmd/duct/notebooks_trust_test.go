@@ -147,7 +147,7 @@ func TestNotebooksAuthorTrust(t *testing.T) {
 		}
 	})
 
-	t.Run("same role runs as itself, another role must trust", func(t *testing.T) {
+	t.Run("same role runs as itself, subset/superset use containment, incomparable role must trust", func(t *testing.T) {
 		// bea has ana's role: nothing to escalate
 		_, body, _ := bea.get("/notebooks/plan?mode=run")
 		if strings.Contains(body, "corre con los permisos de") || strings.Contains(body, "no se abre hasta") {
@@ -156,9 +156,33 @@ func TestNotebooksAuthorTrust(t *testing.T) {
 		if p := s.launcher.last("run", "plan"); p == nil || rights(p.spec.Env["DUCT_TOKEN"]) != "analistas" {
 			t.Errorf("bea's kernel: %v", p)
 		}
-		// nadie (role vacio) is not comparable with ana's: neither her rights nor nadie's are safe to give
+		// nadie (role vacio: zero grants) is strictly contained in analistas, so running ana's code as nadie escalates nothing
+		if _, body, _ = nadie.get("/notebooks/plan"); strings.Contains(body, "no se abre hasta que confíes") || !strings.Contains(body, "<iframe") {
+			t.Fatalf("strict subset reader got a barrier: %s", textOnly(body))
+		}
+		if p := s.launcher.last("run", "plan"); p == nil || rights(p.spec.Env["DUCT_TOKEN"]) != "denied" {
+			t.Errorf("nadie's kernel must hold nadie's own (empty) rights: %v", p)
+		}
+		// senior (non-admin, unfiltered + unmasked gold.customers) strictly contains analistas: runs as ana with a banner
+		mustDuct(t, "role", "create", "senior", "--project", s.root)
+		mustDuct(t, "grant", "select", "on", "gold.customers", "to", "senior", "--project", s.root)
+		mustDuct(t, "user", "create", "sofia", "--role", "senior", "--password", "pw-sofia-123", "--project", s.root)
+		sofia := s.login(t, "sofia", "pw-sofia-123")
+		_, body, _ = sofia.get("/notebooks/plan?mode=run")
+		if strings.Contains(body, "no se abre hasta que confíes") || !strings.Contains(body, "corre con los permisos de") || !strings.Contains(body, "<strong>ana</strong>") {
+			t.Fatalf("non-admin superset reader: %s", textOnly(body))
+		}
+		if p := s.launcher.last("run", "plan"); p == nil || rights(p.spec.Env["DUCT_TOKEN"]) != "analistas" {
+			t.Errorf("sofia's kernel must hold ana's (subset) token: %v", p)
+		}
+		// ar (gold.customers filtered to region='AR') is incomparable with analistas (region='CL', masked rut): must trust
+		mustDuct(t, "role", "create", "ar", "--project", s.root)
+		mustDuct(t, "grant", "select", "on", "gold.customers", "to", "ar", "--project", s.root)
+		mustDuct(t, "policy", "row-filter", "gold.customers", "--role", "ar", "--where", "region = 'AR'", "--project", s.root)
+		mustDuct(t, "user", "create", "ariel", "--role", "ar", "--password", "pw-ariel-123", "--project", s.root)
+		ariel := s.login(t, "ariel", "pw-ariel-123")
 		before := len(s.launcher.all())
-		_, body, _ = nadie.get("/notebooks/plan")
+		_, body, _ = ariel.get("/notebooks/plan")
 		if !strings.Contains(body, "no se abre hasta que confíes") || strings.Contains(body, "<iframe") {
 			t.Fatalf("incomparable role: %s", textOnly(body))
 		}
@@ -167,15 +191,15 @@ func TestNotebooksAuthorTrust(t *testing.T) {
 		}
 		m := hashField.FindStringSubmatch(body)
 		if m == nil {
-			t.Fatal("no trust form for nadie")
+			t.Fatal("no trust form for ariel")
 		}
-		resp, _ := nadie.post("/notebooks/plan/trust", url.Values{"hash": {m[1]}})
-		_ = nadie.follow(resp)
-		if _, body, _ = nadie.get("/notebooks/plan"); !strings.Contains(body, "<iframe") {
-			t.Errorf("after trusting, nadie still cannot open: %s", textOnly(body))
+		resp, _ := ariel.post("/notebooks/plan/trust", url.Values{"hash": {m[1]}})
+		_ = ariel.follow(resp)
+		if _, body, _ = ariel.get("/notebooks/plan"); !strings.Contains(body, "<iframe") {
+			t.Errorf("after trusting, ariel still cannot open: %s", textOnly(body))
 		}
-		if p := s.launcher.last("run", "plan"); rights(p.spec.Env["DUCT_TOKEN"]) != "denied" {
-			t.Errorf("nadie's kernel must hold nadie's own (empty) rights")
+		if p := s.launcher.last("run", "plan"); p == nil || !strings.Contains(rights(p.spec.Env["DUCT_TOKEN"]), "Beto") || strings.Contains(rights(p.spec.Env["DUCT_TOKEN"]), "Ana") {
+			t.Errorf("ariel's kernel must hold ariel's own (AR) rights: %v", p)
 		}
 	})
 

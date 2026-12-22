@@ -23,8 +23,10 @@
 - **Security:** authorization lives here (editor roles, admin-only delete, comment resolve = author or editor); history
   and diffs are editors-only because they show code. The notebooks have their own origin
   (`modules/web/nbauth.go`). Residual risks: see the ADR.
-- **Least privilege of the authors** (`trust.go`): `Policy.Evaluate` decides whose token a notebook's code gets (the reader's, the last
-  unreviewed author's when the reader is `duct_admin`, or "needs trust"); `duct_notebook_trust` (migration 14) holds "Confiar en esta versión"
+- **Least privilege of the authors** (`trust.go`): `Policy.Evaluate` decides whose token a notebook's code gets by comparing
+  effective role permissions (`duct_grants`, `duct_row_filters`, `duct_masks`, plus `duct_admin` as top): the reader's (when all
+  unreviewed authors contain the reader), the newest least-privileged author's (when the reader contains all unreviewed authors
+  and one author is contained in the rest), or "needs trust"; `duct_notebook_trust` (migration 14) holds "Confiar en esta versión"
   per (user, notebook, content hash); `attribute` records changes to files behind an editor's back (author = lock holder / the only live editor /
   `?editores`); a run kernel is stopped when its file changes; `CheckForJob` is the orchestrator's guard (fail closed, `duct notebook approve`).
 - **Tests:** `diff_test.go` (pure), `sandbox_test.go` (real bwrap, skipped without it); the service against a real engine and the console in `cmd/duct/notebooks_console_test.go`.

@@ -3,13 +3,17 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	contract "github.com/alonsoburon/duct/core/contract/v1"
 	"github.com/alonsoburon/duct/core/ingest"
@@ -32,11 +36,35 @@ var pgDriver = func() string {
 
 func podman(t *testing.T, args ...string) string {
 	t.Helper()
-	out, err := exec.Command("podman", args...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("podman %v: %v\n%s", args, err, out)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("podman", args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("podman %v: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(stdout.String())
+}
+
+// containerName returns a unique container name with prefix so t.Cleanup can be
+// registered before `podman run` returns and remove the container even if run
+// fails partway through or emits warnings on stderr.
+func containerName(prefix string) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%d-%s", prefix, os.Getpid(), hex.EncodeToString(b[:]))
+}
+
+// removeContainer forcefully removes a named podman container using a fresh
+// context with a timeout so cleanup still runs after test failure or panic.
+func removeContainer(t *testing.T, name string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "rm", "-f", "--ignore", "-t", "5", name).CombinedOutput()
+	if err != nil {
+		t.Logf("warning: failed to remove container %s: %v\n%s", name, err, out)
+	}
 }
 
 func freePort(t *testing.T) int {

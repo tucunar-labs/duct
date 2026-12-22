@@ -52,10 +52,11 @@ func startRustFS(t *testing.T) *s3Server {
 		if v := os.Getenv("DUCT_TEST_RUSTFS_IMAGE"); v != "" {
 			image = v
 		}
-		id := podman(t, "run", "-d", "--rm",
+		name := containerName("duct-test-rustfs")
+		t.Cleanup(func() { removeContainer(t, name) })
+		podman(t, "run", "-d", "--rm", "--name", name, "--label", "duct.test=rustfs",
 			"-e", "RUSTFS_ACCESS_KEY="+rustfsAccess, "-e", "RUSTFS_SECRET_KEY="+rustfsSecret,
 			"-p", fmt.Sprintf("127.0.0.1:%d:9000", port), image, "/data")
-		t.Cleanup(func() { _ = exec.Command("podman", "rm", "-f", id).Run() })
 		s = &s3Server{endpoint: fmt.Sprintf("127.0.0.1:%d", port), access: rustfsAccess, secret: rustfsSecret}
 	}
 	deadline := time.Now().Add(60 * time.Second)
@@ -79,19 +80,21 @@ func (s *s3Server) env() []string {
 
 // do sends a SigV4-signed request with the root credentials.
 func (s *s3Server) do(method, path string, body []byte) (int, string) {
-	req, err := http.NewRequestWithContext(context.Background(), method, "http://"+s.endpoint+path, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+s.endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, err.Error()
 	}
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
 	req.Header.Set("X-Amz-Content-Sha256", hash)
-	err = v4.NewSigner().SignHTTP(context.Background(),
+	err = v4.NewSigner().SignHTTP(ctx,
 		aws.Credentials{AccessKeyID: s.access, SecretAccessKey: s.secret}, req, hash, "s3", "us-east-1", time.Now())
 	if err != nil {
 		return 0, err.Error()
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		return 0, err.Error()
 	}
