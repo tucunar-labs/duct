@@ -25,6 +25,23 @@ type Firing struct {
 	// NotifiedAt is when it was last notified (firing or reminder); zero when
 	// unknown, which counts as "now" for reminders.
 	NotifiedAt time.Time
+	// ClearingSince is when the firing alert first became absent (RESOLVE_FOR);
+	// zero when it is currently matching.
+	ClearingSince time.Time
+}
+
+// ClockChanges records changes to the FOR (pending) and RESOLVE_FOR (clearing)
+// waiting clocks produced by one evaluation, so the Runner only writes deltas.
+type ClockChanges struct {
+	PendingSet      map[string]time.Time
+	PendingCleared  []string
+	ClearingSet     map[string]time.Time
+	ClearingCleared []string
+}
+
+func (c *ClockChanges) empty() bool {
+	return len(c.PendingSet) == 0 && len(c.PendingCleared) == 0 &&
+		len(c.ClearingSet) == 0 && len(c.ClearingCleared) == 0
 }
 
 // Transition is a change of state of one alert.
@@ -48,8 +65,9 @@ type Transition struct {
 //
 // FOR, RESOLVE_FOR and REPEAT are optional (0: at once / never): a reading
 // that flaps for less than FOR never fires, and one that returns before
-// RESOLVE_FOR never resolves. The waiting clocks are not persisted: a restart
-// starts them again. A Tracker is used by one goroutine.
+// RESOLVE_FOR never resolves. Pending (FOR) and clearing (RESOLVE_FOR) clocks
+// can be seeded on startup so they survive restarts. A Tracker is used by one
+// goroutine.
 type Tracker struct {
 	rule     Rule
 	firing   map[string]*Firing
@@ -64,8 +82,21 @@ func NewTracker(r Rule, seed []Firing) *Tracker {
 	for i := range seed {
 		f := seed[i]
 		t.firing[f.Key] = &f
+		if !f.ClearingSince.IsZero() {
+			t.clearing[f.Key] = f.ClearingSince
+		}
 	}
 	return t
+}
+
+// SeedPending restores persisted FOR waiting clocks for keys that are not
+// already firing.
+func (t *Tracker) SeedPending(pending map[string]time.Time) {
+	for k, since := range pending {
+		if _, ok := t.firing[k]; !ok && !since.IsZero() {
+			t.pending[k] = since
+		}
+	}
 }
 
 // Len is the number of alerts firing.
@@ -102,7 +133,27 @@ func (t *Tracker) Adopt(f Firing) {
 // Call it only after a successful evaluation: on an error, skip it so no
 // alert is resolved by accident.
 func (t *Tracker) Apply(now time.Time, hits []Hit) []Transition {
+	ts, _ := t.apply(now, hits)
+	return ts
+}
+
+// apply is Apply with the delta of FOR (pending) and RESOLVE_FOR (clearing)
+// waiting clocks so the Runner can persist only changes.
+func (t *Tracker) apply(now time.Time, hits []Hit) ([]Transition, ClockChanges) {
 	var out, reminders []Transition
+	var delta ClockChanges
+	addPending := func(k string, since time.Time) {
+		if delta.PendingSet == nil {
+			delta.PendingSet = map[string]time.Time{}
+		}
+		delta.PendingSet[k] = since
+	}
+	addClearing := func(k string, since time.Time) {
+		if delta.ClearingSet == nil {
+			delta.ClearingSet = map[string]time.Time{}
+		}
+		delta.ClearingSet[k] = since
+	}
 	current := make(map[string]bool, len(hits))
 	for _, h := range hits {
 		if current[h.Key] {
@@ -111,7 +162,14 @@ func (t *Tracker) Apply(now time.Time, hits []Hit) []Transition {
 		current[h.Key] = true
 		if f, ok := t.firing[h.Key]; ok {
 			f.Row = h.Row // deduplicated: no notification
-			delete(t.clearing, h.Key)
+			if _, was := t.clearing[h.Key]; was {
+				delete(t.clearing, h.Key)
+				delta.ClearingCleared = append(delta.ClearingCleared, h.Key)
+			}
+			if _, was := t.pending[h.Key]; was {
+				delete(t.pending, h.Key)
+				delta.PendingCleared = append(delta.PendingCleared, h.Key)
+			}
 			if t.rule.Repeat > 0 {
 				if f.NotifiedAt.IsZero() {
 					f.NotifiedAt = now
@@ -128,15 +186,22 @@ func (t *Tracker) Apply(now time.Time, hits []Hit) []Transition {
 			t.pending[h.Key] = now
 		}
 		if now.Sub(since) < t.rule.For {
+			if !waiting {
+				addPending(h.Key, since)
+			}
 			continue
 		}
 		delete(t.pending, h.Key)
+		if waiting {
+			delta.PendingCleared = append(delta.PendingCleared, h.Key)
+		}
 		t.firing[h.Key] = &Firing{Key: h.Key, Since: since, Row: h.Row, NotifiedAt: now}
 		out = append(out, t.transition(contract.AlertFiring, h.Key, h.Row, now, since))
 	}
 	for key := range t.pending {
 		if !current[key] {
 			delete(t.pending, key) // the condition did not hold long enough
+			delta.PendingCleared = append(delta.PendingCleared, key)
 		}
 	}
 	out = append(out, reminders...)
@@ -149,6 +214,7 @@ func (t *Tracker) Apply(now time.Time, hits []Hit) []Transition {
 			if !ok {
 				t.clearing[key] = now
 				first = now
+				addClearing(key, now)
 			}
 			if now.Sub(first) < t.rule.ResolveFor {
 				continue
@@ -158,7 +224,7 @@ func (t *Tracker) Apply(now time.Time, hits []Hit) []Transition {
 		delete(t.clearing, key)
 		out = append(out, t.transition(contract.AlertResolved, key, f.Row, now, f.Since))
 	}
-	return out
+	return out, delta
 }
 
 func (t *Tracker) transition(st contract.AlertState, key string, row map[string]string, now, since time.Time) Transition {

@@ -39,10 +39,14 @@ alerta activa se carga del estado y no se repite mientras siga disparada; si el 
 el aviso y el guardado, se repite una vez), pero no perderlo. Un canal caído no bloquea a los
 demás ni al registro: queda `delivered = false` con el error.
 
-## Histéresis, recordatorios, silencios (2026-10-07)
-`-- FOR`, `-- RESOLVE_FOR`, `-- REPEAT` viven en el `Tracker` (relojes en memoria). Los silencios
-(`duct_alert_silences`) se consultan al entregar (`deliver`): no se envía a los canales, el estado
-avanza y Bronze guarda `silenced #id`. CLI: `duct alerts status|silences|silence|unsilence`.
+## Histéresis, recordatorios, silencios (2026-10-07, v3 2026-12-22)
+`-- FOR`, `-- RESOLVE_FOR`, `-- REPEAT` viven en el `Tracker` y los relojes de espera se persisten
+en `duct.duct_alert_pending` (`FOR`) y `duct.duct_alert_state.clearing_since_us` (`RESOLVE_FOR`,
+migración 15) para sobrevivir reinicios; solo se escriben cambios. Los silencios
+(`duct_alert_silences`, con columnas opcionales `severity` y `matchers` JSON) admiten regla,
+`--key`, `--severity` y `--label k=v` repetible (sin regla = comodín); se consultan al entregar
+(`deliver`): no se envía a los canales, el estado avanza y Bronze guarda `silenced #id`. CLI:
+`duct alerts status|silences|silence|unsilence`.
 
 ## Activo/activo (`coord.go`)
 Un lease por (regla, clave) en `duct_alert_state` (status `firing_pending|firing|resolving`, titular,
@@ -54,8 +58,7 @@ barrido de huérfanas cada `ttl` (sin confirmar por `max(4·ttl, 60 s)`); lápid
 `BIGINT` (el scanner SQLite de DuckDB no hace `UPDATE` de `TIMESTAMP` agregados con `ALTER`).
 
 ## Límites conocidos
-Los relojes de `FOR`/`RESOLVE_FOR`/`REPEAT` no se persisten (un reinicio los reinicia). Con nombre de
-instancia aleatorio, resolver una alerta despejada durante una caída espera hasta un lease.
+Con nombre de instancia aleatorio, resolver una alerta despejada durante una caída espera hasta un lease.
 
 Tests: `core/alerts/alerts_test.go` (reglas, máquina de estados), `cmd/duct/alerts_test.go`
 (Runner con consumidor falso), `test/integration/stream_kafka_test.go` (Kafka real).

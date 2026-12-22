@@ -506,3 +506,157 @@ func testAlertsActiveActive(t *testing.T) {
 		}
 	}
 }
+
+// TestAlertsPersistClocks: FOR and RESOLVE_FOR waiting clocks survive a runner
+// restart, and a blip / dip clears the persisted clock.
+func testAlertsPersistClocks(t *testing.T) {
+	root, h, url := alertsProject(t, ruleWith("-- FOR 2s\n-- RESOLVE_FOR 2s\n"))
+	fd, stop := startAlertsAs(t, root, url, "inst1", 0)
+	fd.send("s1", 20)
+	time.Sleep(400 * time.Millisecond)
+
+	// Blip: pending row is created then cleared before FOR elapses.
+	fd.send("s1", 95)
+	waitFor(t, "pending row persisted", 5*time.Second, func() bool {
+		return strings.Contains(queryCSV(t, root, "SELECT rule, alert_key FROM duct.duct_alert_pending"), "hot,s1")
+	})
+	fd.send("s1", 20)
+	waitFor(t, "pending row cleared on blip", 5*time.Second, func() bool {
+		return strings.TrimSpace(queryCSV(t, root, "SELECT count(*) FROM duct.duct_alert_pending")) == "count_star()\n0"
+	})
+	if got := h.snapshot(); len(got) != 0 {
+		t.Fatalf("blip fired: %v", got)
+	}
+
+	// Start FOR clock, stop the runner while pending, wait so remaining time is short.
+	fd.send("s1", 96)
+	waitFor(t, "pending row persisted before restart", 5*time.Second, func() bool {
+		return strings.Contains(queryCSV(t, root, "SELECT rule, alert_key FROM duct.duct_alert_pending"), "hot,s1")
+	})
+	stop()
+	time.Sleep(1500 * time.Millisecond)
+
+	// Restart: persisted FOR clock fires almost immediately (< 1.8s, not a fresh 2s).
+	restarted := time.Now()
+	fd, stop = startAlertsAs(t, root, url, "inst1", 0)
+	fd.send("s1", 96)
+	at := h.find(t, "hot", "s1", "firing", 3*time.Second)
+	if d := at.Sub(restarted); d >= 1800*time.Millisecond {
+		t.Errorf("after restart FOR took %s, expected persisted clock to shorten it", d)
+	}
+	waitFor(t, "pending row removed after firing", 5*time.Second, func() bool {
+		return strings.TrimSpace(queryCSV(t, root, "SELECT count(*) FROM duct.duct_alert_pending")) == "count_star()\n0"
+	})
+
+	// Dip clears clearing_since_us back to NULL.
+	fd.send("s1", 20)
+	waitFor(t, "clearing_since_us persisted", 5*time.Second, func() bool {
+		return strings.TrimSpace(queryCSV(t, root, "SELECT clearing_since_us IS NOT NULL AS c FROM duct.duct_alert_state WHERE rule = 'hot' AND alert_key = 's1'")) == "c\ntrue"
+	})
+	fd.send("s1", 97)
+	waitFor(t, "clearing_since_us cleared on dip", 5*time.Second, func() bool {
+		return strings.TrimSpace(queryCSV(t, root, "SELECT clearing_since_us IS NULL AS c FROM duct.duct_alert_state WHERE rule = 'hot' AND alert_key = 's1'")) == "c\ntrue"
+	})
+	if n := h.count("hot", "s1", "resolved"); n != 0 {
+		t.Fatalf("short dip resolved the alert")
+	}
+
+	// Start RESOLVE_FOR clock, stop runner, wait so remaining time is short.
+	fd.send("s1", 20)
+	waitFor(t, "clearing_since_us persisted before restart", 5*time.Second, func() bool {
+		return strings.TrimSpace(queryCSV(t, root, "SELECT clearing_since_us IS NOT NULL AS c FROM duct.duct_alert_state WHERE rule = 'hot' AND alert_key = 's1'")) == "c\ntrue"
+	})
+	stop()
+	time.Sleep(1500 * time.Millisecond)
+
+	// Restart: persisted RESOLVE_FOR resolves quickly (< 1.8s, not a fresh 2s).
+	restarted = time.Now()
+	fd, stop = startAlertsAs(t, root, url, "inst1", 0)
+	defer stop()
+	fd.send("s1", 20)
+	at = h.find(t, "hot", "s1", "resolved", 3*time.Second)
+	if d := at.Sub(restarted); d >= 1800*time.Millisecond {
+		t.Errorf("after restart RESOLVE_FOR took %s, expected persisted clock to shorten it", d)
+	}
+}
+
+// TestAlertsSilencesByLabelAndSeverity: silences match by severity and labels
+// (with or without a rule name), mute matching notifications, and appear in
+// `silences` and `status`.
+func testAlertsSilencesByLabelAndSeverity(t *testing.T) {
+	hot := "-- EVERY 100ms\n-- KEY sensor_id\n-- SEVERITY critical\n-- CHANNELS webhook:ops\n-- MESSAGE {sensor_id} hot {temp}\n" +
+		`SELECT sensor_id, temp, 'north' AS zone FROM (
+  SELECT *, row_number() OVER (PARTITION BY sensor_id ORDER BY _kafka_ts DESC, _kafka_offset DESC) AS rn FROM sensors
+) WHERE rn = 1 AND temp > 80`
+	warm := "-- EVERY 100ms\n-- KEY sensor_id\n-- SEVERITY warning\n-- CHANNELS webhook:ops\n-- MESSAGE {sensor_id} warm {temp}\n" +
+		`SELECT sensor_id, temp, 'south' AS zone FROM (
+  SELECT *, row_number() OVER (PARTITION BY sensor_id ORDER BY _kafka_ts DESC, _kafka_offset DESC) AS rn FROM sensors
+) WHERE rn = 1 AND temp > 50`
+	root, h, url := alertsProject(t, hot)
+	writeFile(t, root+"/alerts/warm.sql", warm)
+
+	// Validation errors.
+	if _, _, code := duct(t, "alerts", "silence", "--for", "1h", "--reason", "empty", "--project", root); code == 0 {
+		t.Error("silence with no selector accepted")
+	}
+	if _, _, code := duct(t, "alerts", "silence", "--severity", "meh", "--for", "1h", "--reason", "bad", "--project", root); code == 0 {
+		t.Error("silence with invalid severity accepted")
+	}
+	if _, _, code := duct(t, "alerts", "silence", "--label", "noequals", "--for", "1h", "--reason", "bad", "--project", root); code == 0 {
+		t.Error("silence with malformed label accepted")
+	}
+
+	out1 := mustDuct(t, "alerts", "silence", "--severity", "warning", "--for", "1h", "--reason", "ignore warnings", "--project", root)
+	if !strings.Contains(out1, "silenced * severity=warning") {
+		t.Fatalf("severity silence output: %q", out1)
+	}
+	out2 := mustDuct(t, "alerts", "silence", "hot", "--label", "sensor_id=s1", "--label", "zone=north", "--for", "1h", "--reason", "sensor s1 maintenance", "--project", root)
+	if !strings.Contains(out2, "sensor_id=s1 zone=north") {
+		t.Fatalf("label silence output: %q", out2)
+	}
+	lst := mustDuct(t, "alerts", "silences", "--project", root)
+	if !strings.Contains(lst, "severity=warning") || !strings.Contains(lst, "sensor_id=s1 zone=north") {
+		t.Fatalf("silences listing: %s", lst)
+	}
+
+	fd, stop := startAlerts(t, root, url)
+	defer stop()
+	fd.send("s1", 20)
+	fd.send("s2", 20)
+	time.Sleep(400 * time.Millisecond)
+
+	fd.send("s1", 95) // hot/s1 silenced by label; warm/s1 silenced by severity
+	fd.send("s2", 95) // warm/s2 silenced by severity; hot/s2 NOT silenced
+	h.find(t, "hot", "s2", "firing", 3*time.Second)
+	time.Sleep(600 * time.Millisecond)
+
+	if n := h.count("hot", "s1", "firing"); n != 0 {
+		t.Errorf("hot/s1 silenced by labels notified %d times", n)
+	}
+	if n := h.count("warm", "s1", "firing") + h.count("warm", "s2", "firing"); n != 0 {
+		t.Errorf("warm alerts silenced by severity notified %d times", n)
+	}
+
+	waitFor(t, "silenced entries in Bronze", 15*time.Second, func() bool {
+		rec := queryCSV(t, root, "SELECT rule, alert_key, channels FROM bronze.duct_alerts ORDER BY rule, alert_key")
+		return strings.Contains(rec, "hot,s1,silenced #") && strings.Contains(rec, "warm,s2,silenced #")
+	})
+
+	status := mustDuct(t, "alerts", "status", "--project", root)
+	for _, line := range strings.Split(status, "\n") {
+		switch {
+		case strings.Contains(line, "hot [s1]"):
+			if !strings.Contains(line, "SILENCED") {
+				t.Errorf("hot [s1] should show SILENCED: %s", line)
+			}
+		case strings.Contains(line, "warm [s2]"):
+			if !strings.Contains(line, "SILENCED") {
+				t.Errorf("warm [s2] should show SILENCED: %s", line)
+			}
+		case strings.Contains(line, "hot [s2]"):
+			if strings.Contains(line, "SILENCED") {
+				t.Errorf("hot [s2] should not show SILENCED: %s", line)
+			}
+		}
+	}
+}

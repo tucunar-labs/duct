@@ -321,3 +321,116 @@ func TestTrackerRepeat(t *testing.T) {
 		t.Fatalf("seeded with NotifiedAt: %q", got)
 	}
 }
+
+func TestTrackerClockChangesAndSeeds(t *testing.T) {
+	r, _ := ParseRule("r", "-- FOR 30s\n-- RESOLVE_FOR 20s\nSELECT 1 AS key")
+	t0 := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+
+	tr := NewTracker(r, nil)
+	ts, d := tr.apply(at(0), hits("a"))
+	if len(ts) != 0 || !d.PendingSet["a"].Equal(at(0)) || len(d.PendingCleared) != 0 {
+		t.Fatalf("first hit: ts=%v delta=%+v", ts, d)
+	}
+	// Still pending: no delta written again.
+	_, d = tr.apply(at(10), hits("a"))
+	if !d.empty() {
+		t.Fatalf("steady pending produced delta: %+v", d)
+	}
+	// Blip clears pending.
+	_, d = tr.apply(at(12), nil)
+	if len(d.PendingCleared) != 1 || d.PendingCleared[0] != "a" {
+		t.Fatalf("blip should clear pending: %+v", d)
+	}
+
+	// Seed pending across restart: fires at remaining FOR, keeping original since.
+	tr = NewTracker(r, nil)
+	tr.SeedPending(map[string]time.Time{"a": at(0)})
+	if ts, d = tr.apply(at(20), hits("a")); len(ts) != 0 || !d.empty() {
+		t.Fatalf("before seeded FOR elapsed: ts=%v delta=%+v", ts, d)
+	}
+	ts, d = tr.apply(at(31), hits("a"))
+	if got := states(ts); got != "firing:a" || !ts[0].Since.Equal(at(0)) {
+		t.Fatalf("seeded FOR fire: %q since=%v", got, ts)
+	}
+	if len(d.PendingCleared) != 1 || d.PendingCleared[0] != "a" {
+		t.Fatalf("firing should clear pending: %+v", d)
+	}
+
+	// Clearing delta on absence and recovery.
+	ts, d = tr.apply(at(40), nil)
+	if len(ts) != 0 || !d.ClearingSet["a"].Equal(at(40)) {
+		t.Fatalf("first absence: ts=%v delta=%+v", ts, d)
+	}
+	if _, d = tr.apply(at(45), nil); !d.empty() {
+		t.Fatalf("steady clearing produced delta: %+v", d)
+	}
+	if _, d = tr.apply(at(48), hits("a")); len(d.ClearingCleared) != 1 || d.ClearingCleared[0] != "a" {
+		t.Fatalf("recovery should clear clearing clock: %+v", d)
+	}
+
+	// Seed clearing across restart: resolves after remaining RESOLVE_FOR.
+	tr = NewTracker(r, []Firing{{Key: "a", Since: at(0), ClearingSince: at(40)}})
+	if ts, d = tr.apply(at(55), nil); len(ts) != 0 || !d.empty() {
+		t.Fatalf("before seeded RESOLVE_FOR elapsed: ts=%v delta=%+v", ts, d)
+	}
+	if ts, _ = tr.apply(at(61), nil); states(ts) != "resolved:a" {
+		t.Fatalf("seeded RESOLVE_FOR resolve: %q", states(ts))
+	}
+
+	// FOR=0 fires immediately without emitting pending deltas.
+	r0, _ := ParseRule("r0", "SELECT 1 AS key")
+	tr0 := NewTracker(r0, nil)
+	ts, d = tr0.apply(at(0), hits("a"))
+	if states(ts) != "firing:a" || !d.empty() {
+		t.Fatalf("FOR=0 immediate fire: ts=%q delta=%+v", states(ts), d)
+	}
+
+	// Adopting a firing alert while pending clears pending on next eval.
+	tr = NewTracker(r, nil)
+	tr.SeedPending(map[string]time.Time{"a": at(0)})
+	tr.Adopt(Firing{Key: "a", Since: at(0)})
+	if _, d = tr.apply(at(5), hits("a")); len(d.PendingCleared) != 1 || d.PendingCleared[0] != "a" {
+		t.Fatalf("adopted alert should clear stale pending: %+v", d)
+	}
+}
+
+func TestSilenceMatchesAlert(t *testing.T) {
+	labels := map[string]string{"sensor_id": "s1", "zone": "north", "empty": ""}
+	cases := []struct {
+		name string
+		sil  Silence
+		rule string
+		key  string
+		sev  string
+		want bool
+	}{
+		{"rule only match", Silence{Rule: "hot"}, "hot", "s1", "critical", true},
+		{"rule only miss", Silence{Rule: "hot"}, "cold", "s1", "critical", false},
+		{"rule and key match", Silence{Rule: "hot", Key: "s1"}, "hot", "s1", "critical", true},
+		{"rule and key miss", Silence{Rule: "hot", Key: "s2"}, "hot", "s1", "critical", false},
+		{"severity wildcard rule match", Silence{Severity: "CRITICAL"}, "hot", "s1", "critical", true},
+		{"severity miss", Silence{Severity: "warning"}, "hot", "s1", "critical", false},
+		{"labels match", Silence{Labels: map[string]string{"sensor_id": "s1", "zone": "north"}}, "hot", "s1", "critical", true},
+		{"labels empty value match", Silence{Labels: map[string]string{"empty": ""}}, "hot", "s1", "critical", true},
+		{"labels missing key miss", Silence{Labels: map[string]string{"missing": ""}}, "hot", "s1", "critical", false},
+		{"labels value miss", Silence{Labels: map[string]string{"zone": "south"}}, "hot", "s1", "critical", false},
+		{"combined match", Silence{Rule: "hot", Severity: "critical", Labels: map[string]string{"zone": "north"}}, "hot", "s1", "critical", true},
+		{"combined miss on label", Silence{Rule: "hot", Severity: "critical", Labels: map[string]string{"zone": "south"}}, "hot", "s1", "critical", false},
+	}
+	for _, tc := range cases {
+		if got := tc.sil.MatchesAlert(tc.rule, tc.key, tc.sev, labels); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// Matches (without severity/labels) must not match scoped silences.
+	if (Silence{Rule: "hot", Severity: "critical"}).Matches("hot", "s1") {
+		t.Error("Matches returned true for severity-scoped silence")
+	}
+	if (Silence{Rule: "hot", Labels: map[string]string{"zone": "north"}}).Matches("hot", "s1") {
+		t.Error("Matches returned true for label-scoped silence")
+	}
+	if !(Silence{Rule: "hot"}).Matches("hot", "s1") {
+		t.Error("Matches returned false for rule-only silence")
+	}
+}

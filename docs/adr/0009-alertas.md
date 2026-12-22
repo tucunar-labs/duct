@@ -42,7 +42,17 @@ Estado: aceptada (2026-10-03)
   pero no perderlo.
 - Límites (resueltos abajo): histéresis, recordatorios, silencios y activo/activo.
 
-## Implementado (2026-10-07): histéresis, recordatorios, silencios y activo/activo
+## Implementado (2026-12-22): persistencia de relojes y silencios por etiqueta/severidad
+- **Relojes persistidos** (migración 15 `alerts_v3`): `FOR` se guarda en `duct.duct_alert_pending`
+  (`rule, alert_key, since_us`) y `RESOLVE_FOR` en `duct.duct_alert_state.clearing_since_us`
+  (`BIGINT` en microsegundos). Solo se escriben transiciones; un parpadeo limpia `pending`, una
+  recuperación limpia `clearing_since_us`, y al disparar `pending` se borra tras `ClaimFiring`.
+  Al reiniciar, `Runner` recupera ambos relojes y dispara o resuelve tras el tiempo restante.
+- **Silencios por etiqueta y severidad:** `duct.duct_alert_silences` añade `severity` y `matchers`
+  (JSON `clave -> valor`). `duct alerts silence [<regla>] [--key K] [--severity S] [--label k=v ...]`
+  permite omitir la regla (comodín) siempre que haya al menos un selector. Todas las etiquetas del
+  silencio deben coincidir exactamente; la severidad no distingue mayúsculas. `status` y `deliver`
+  usan `MatchesAlert` / `SilencedByAlert`.
 - **Directivas** `-- FOR 30s` (la condición debe sostenerse ese tiempo antes de disparar; un
   parpadeo más corto no dispara nada ni se registra; `firing_since` es el inicio de la condición),
   `-- RESOLVE_FOR 1m` (simétrico: la alerta sigue disparada mientras la ausencia dure menos) y

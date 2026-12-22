@@ -64,7 +64,7 @@ func cmdAlerts(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 	}
 	if sub != "" && sub != "check" {
-		return usageErr("unknown subcommand %q (check | status | silences | silence <rule> | unsilence <id>)", sub)
+		return usageErr("unknown subcommand %q (check | status | silences | silence [<rule>] | unsilence <id>)", sub)
 	}
 	p, err := findProject(*dir)
 	if err != nil {

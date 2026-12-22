@@ -420,6 +420,25 @@ var Migrations = []Migration{
 			)`,
 		},
 	},
+	{
+		// Alerts v3 (ADR 0009): persist FOR/RESOLVE_FOR waiting clocks across restarts
+		// and add severity/label matchers to silences. Instants added to existing
+		// tables are epoch microseconds in BIGINT columns (DuckDB's SQLite scanner
+		// cannot UPDATE a TIMESTAMP column added by ALTER TABLE).
+		Version: 15,
+		Name:    "alerts_v3",
+		SQL: []string{
+			`CREATE TABLE IF NOT EXISTS duct.duct_alert_pending (
+				rule VARCHAR NOT NULL,
+				alert_key VARCHAR NOT NULL,
+				since_us BIGINT NOT NULL,
+				PRIMARY KEY (rule, alert_key)
+			)`,
+			`ALTER TABLE duct.duct_alert_state ADD COLUMN clearing_since_us BIGINT`,
+			`ALTER TABLE duct.duct_alert_silences ADD COLUMN severity VARCHAR`,
+			`ALTER TABLE duct.duct_alert_silences ADD COLUMN matchers VARCHAR`,
+		},
+	},
 }
 
 const createMigrations = `CREATE TABLE IF NOT EXISTS duct.duct_migrations (

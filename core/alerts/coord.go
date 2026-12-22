@@ -352,29 +352,74 @@ func (c *Coord) Stale(ctx context.Context, rule string, age time.Duration) ([]Fi
 	return out, nil
 }
 
-// Silence is a mute on a rule (and optionally one key).
+// Silence is a mute on alerts matching Rule, Key, Severity and Labels.
+// Empty Rule, Key or Severity act as wildcards; every entry in Labels must
+// match the alert's labels exactly.
 type Silence struct {
 	ID        int64
-	Rule, Key string // Key "" = every key of the rule
+	Rule, Key string // "" = any rule / any key
+	Severity  string // "" = any severity
+	Labels    map[string]string
 	Reason    string
 	By        string
 	Created   time.Time
 	Expires   time.Time
 }
 
-// Matches reports whether the silence covers (rule, key).
+// Matches reports whether the silence covers (rule, key) without severity or
+// label restrictions. Use MatchesAlert when severity and labels are known.
 func (s Silence) Matches(rule, key string) bool {
-	return s.Rule == rule && (s.Key == "" || s.Key == key)
+	return s.Severity == "" && len(s.Labels) == 0 && s.MatchesAlert(rule, key, "", nil)
+}
+
+// MatchesAlert reports whether the silence covers an alert with the given
+// rule, key, severity and labels.
+func (s Silence) MatchesAlert(rule, key, severity string, labels map[string]string) bool {
+	if s.Rule != "" && s.Rule != rule {
+		return false
+	}
+	if s.Key != "" && s.Key != key {
+		return false
+	}
+	if s.Severity != "" && !strings.EqualFold(s.Severity, severity) {
+		return false
+	}
+	for k, want := range s.Labels {
+		if got, ok := labels[k]; !ok || got != want {
+			return false
+		}
+	}
+	return true
 }
 
 // AddSilence mutes rule (and key, if not empty) for d.
 func AddSilence(ctx context.Context, eng contract.Engine, rule, key, reason, by string, d time.Duration, now time.Time) (Silence, error) {
-	id := now.UnixMicro()*1000 + rand.Int64N(1000)
-	s := Silence{ID: id, Rule: rule, Key: key, Reason: reason, By: by, Created: now.UTC(), Expires: now.UTC().Add(d)}
+	return AddSilenceMatch(ctx, eng, Silence{Rule: rule, Key: key, Reason: reason, By: by}, d, now)
+}
+
+// AddSilenceMatch persists a silence with optional rule, key, severity and
+// label matchers for duration d.
+func AddSilenceMatch(ctx context.Context, eng contract.Engine, s Silence, d time.Duration, now time.Time) (Silence, error) {
+	s.ID = now.UnixMicro()*1000 + rand.Int64N(1000)
+	s.Severity = strings.ToLower(s.Severity)
+	s.Created = now.UTC()
+	s.Expires = now.UTC().Add(d)
+	sevSQL := "NULL"
+	if s.Severity != "" {
+		sevSQL = lit(s.Severity)
+	}
+	matchersSQL := "NULL"
+	if len(s.Labels) > 0 {
+		b, err := json.Marshal(s.Labels)
+		if err != nil {
+			return Silence{}, err
+		}
+		matchersSQL = lit(string(b))
+	}
 	err := txretry.Do(ctx, txretry.Default, func(ctx context.Context) error {
 		return eng.Exec(ctx, fmt.Sprintf(
-			"INSERT INTO duct.duct_alert_silences (id, rule, alert_key, reason, created_by, created_at, expires_at) VALUES (%d, %s, %s, %s, %s, %s, %s)",
-			s.ID, lit(rule), lit(key), lit(reason), lit(by), tsLit(s.Created), tsLit(s.Expires)))
+			"INSERT INTO duct.duct_alert_silences (id, rule, alert_key, severity, matchers, reason, created_by, created_at, expires_at) VALUES (%d, %s, %s, %s, %s, %s, %s, %s, %s)",
+			s.ID, lit(s.Rule), lit(s.Key), sevSQL, matchersSQL, lit(s.Reason), lit(s.By), tsLit(s.Created), tsLit(s.Expires)))
 	})
 	return s, err
 }
@@ -392,14 +437,17 @@ func RemoveSilence(ctx context.Context, eng contract.Engine, id int64) (bool, er
 // ActiveSilences lists the silences that have not expired at now, newest first.
 func ActiveSilences(ctx context.Context, eng contract.Engine, now time.Time) ([]Silence, error) {
 	c := &Coord{Eng: eng}
-	rs, err := c.rows(ctx, "SELECT id, rule, alert_key, reason, created_by, "+epochOf("created_at")+", "+epochOf("expires_at")+
+	rs, err := c.rows(ctx, "SELECT id, rule, alert_key, COALESCE(severity, ''), COALESCE(matchers, ''), reason, created_by, "+epochOf("created_at")+", "+epochOf("expires_at")+
 		" FROM duct.duct_alert_silences WHERE CAST(expires_at AS TIMESTAMP) > "+tsLit(now)+" ORDER BY id DESC")
 	if err != nil {
 		return nil, err
 	}
 	var out []Silence
 	for _, r := range rs {
-		s := Silence{Rule: r[1], Key: r[2], Reason: r[3], By: r[4], Created: microTime(r[5]), Expires: microTime(r[6])}
+		s := Silence{Rule: r[1], Key: r[2], Severity: r[3], Reason: r[5], By: r[6], Created: microTime(r[7]), Expires: microTime(r[8])}
+		if r[4] != "" {
+			_ = json.Unmarshal([]byte(r[4]), &s.Labels)
+		}
 		_, _ = fmt.Sscan(r[0], &s.ID)
 		out = append(out, s)
 	}
@@ -420,23 +468,45 @@ func SilencedBy(ctx context.Context, eng contract.Engine, rule, key string, now 
 	return nil, nil
 }
 
+// SilencedByAlert returns the active silence that covers the alert with the
+// given rule, key, severity and labels, if any.
+func SilencedByAlert(ctx context.Context, eng contract.Engine, rule, key, severity string, labels map[string]string, now time.Time) (*Silence, error) {
+	all, err := ActiveSilences(ctx, eng, now)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range all {
+		if s.MatchesAlert(rule, key, severity, labels) {
+			return &s, nil
+		}
+	}
+	return nil, nil
+}
+
 // StateRow is one alert of duct.duct_alert_state as `duct alerts status` shows it.
 type StateRow struct {
 	Rule, Key, Severity, Status, Holder string
+	Labels                              map[string]string
 	Since                               time.Time
 	NotifiedAt                          time.Time
+	ClearingSince                       time.Time
 }
 
 // ListState returns every alert in the shared state.
 func ListState(ctx context.Context, eng contract.Engine) ([]StateRow, error) {
 	c := &Coord{Eng: eng}
-	rs, err := c.rows(ctx, "SELECT rule, alert_key, severity, COALESCE(status, 'firing'), COALESCE(holder, ''), "+epochOf("firing_since")+", COALESCE(CAST(notified_at_us AS VARCHAR), '') FROM duct.duct_alert_state ORDER BY rule, alert_key")
+	rs, err := c.rows(ctx, "SELECT rule, alert_key, severity, COALESCE(status, 'firing'), COALESCE(holder, ''), COALESCE(labels, '{}'), "+
+		epochOf("firing_since")+", COALESCE(CAST(notified_at_us AS VARCHAR), ''), COALESCE(CAST(clearing_since_us AS VARCHAR), '') "+
+		"FROM duct.duct_alert_state ORDER BY rule, alert_key")
 	if err != nil {
 		return nil, err
 	}
 	var out []StateRow
 	for _, r := range rs {
-		out = append(out, StateRow{Rule: r[0], Key: r[1], Severity: r[2], Status: r[3], Holder: r[4], Since: microTime(r[5]), NotifiedAt: microTime(r[6])})
+		row := StateRow{Rule: r[0], Key: r[1], Severity: r[2], Status: r[3], Holder: r[4],
+			Since: microTime(r[6]), NotifiedAt: microTime(r[7]), ClearingSince: microTime(r[8])}
+		_ = json.Unmarshal([]byte(r[5]), &row.Labels)
+		out = append(out, row)
 	}
 	return out, nil
 }

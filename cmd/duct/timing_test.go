@@ -19,6 +19,8 @@ func TestTiming(t *testing.T) {
 		{"TestAlertsHysteresisAndReminders", testAlertsHysteresisAndReminders},
 		{"TestAlertsSilences", testAlertsSilences},
 		{"TestAlertsActiveActive", testAlertsActiveActive},
+		{"TestAlertsPersistClocks", testAlertsPersistClocks},
+		{"TestAlertsSilencesByLabelAndSeverity", testAlertsSilencesByLabelAndSeverity},
 		{"TestE2EJobsServeSchedulerAndTriggers", testE2EJobsServeSchedulerAndTriggers},
 		{"TestJobsHotReload", testJobsHotReload},
 		{"TestJobsCatchup", testJobsCatchup},
