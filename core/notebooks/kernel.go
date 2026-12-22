@@ -246,6 +246,11 @@ func (s *Service) stop(k *kernel, why string) {
 		delete(s.kernels, k.key)
 	}
 	s.mu.Unlock()
+	if k.tokenID != "" && s.o.Tokens != nil {
+		// Revoke before stopping the process so the kernel loses DB access
+		// immediately (and before k.proc.Stop() signals exit).
+		s.revoke(k.tokenID)
+	}
 	if k.proc != nil {
 		k.proc.Stop()
 	}
@@ -256,9 +261,6 @@ func (s *Service) stop(k *kernel, why string) {
 		}
 		s.attribute(ctx, k) // what its code wrote into the other notebooks
 		cancel()
-	}
-	if k.tokenID != "" && s.o.Tokens != nil {
-		s.revoke(k.tokenID)
 	}
 	slog.Info("notebooks: process stopped", "user", k.user, "notebook", k.name, "mode", k.mode, "why", why)
 }

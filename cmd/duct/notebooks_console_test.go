@@ -826,13 +826,14 @@ func TestNotebooksIdle(t *testing.T) {
 	if code, _, _ := bb.get("/nb/edit/hello/ping"); code != 404 {
 		t.Errorf("proxy to a dead process: %d", code)
 	}
-	rows := queryRows(t, s.root, "SELECT author FROM duct.duct_notebook_versions WHERE notebook = 'hello' AND action = 'save'")
-	if len(rows) == 0 || rows[len(rows)-1]["author"] != "bea" {
-		t.Errorf("last save not recorded for bea: %v", rows)
-	}
-	if n := queryRows(t, s.root, "SELECT count(*) AS n FROM duct.duct_tokens WHERE label LIKE 'notebook %' AND NOT revoked")[0]["n"]; n != float64(0) {
-		t.Errorf("tokens left after the kill: %v", n)
-	}
+	// stop() records the final save after k.proc.Stop() returns, so wait for it.
+	nbWait(t, "last save recorded for bea", 15*time.Second, func() bool {
+		rows := queryRows(t, s.root, "SELECT author FROM duct.duct_notebook_versions WHERE notebook = 'hello' AND action = 'save'")
+		return len(rows) > 0 && rows[len(rows)-1]["author"] == "bea"
+	})
+	nbWait(t, "notebook tokens revoked", 15*time.Second, func() bool {
+		return queryRows(t, s.root, "SELECT count(*) AS n FROM duct.duct_tokens WHERE label LIKE 'notebook %' AND NOT revoked")[0]["n"] == float64(0)
+	})
 	// the lock is free: ana edits now
 	resp, body := ana.do("GET", "/notebooks/hello", nil)
 	if resp.StatusCode != 200 || strings.Contains(body, "Solo lectura") {
