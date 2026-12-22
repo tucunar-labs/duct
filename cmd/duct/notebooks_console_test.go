@@ -365,6 +365,7 @@ var versionCount = regexp.MustCompile(`class="font-mono">#(\d+)</td>`)
 // TestNotebooksConsole drives the notebook pages of a real server with a fake
 // marimo: roles, the per-file lock, the proxy, history, comments and lifecycle.
 func TestNotebooksConsole(t *testing.T) {
+	t.Parallel()
 	s := startNotebookConsole(t, "10m")
 	ana := s.login(t, "ana", "pw-ana-123")
 	bea := s.login(t, "bea", "pw-bea-123")
@@ -797,6 +798,7 @@ func textOnly(html string) string {
 // TestNotebooksIdle: a process lives while its user is active, dies after idle_timeout
 // (token revoked, lock released, last save recorded) and the proxy then has nothing to reach.
 func TestNotebooksIdle(t *testing.T) {
+	t.Parallel()
 	s := startNotebookConsole(t, "2s")
 	bea := s.login(t, "bea", "pw-bea-123")
 	ana := s.login(t, "ana", "pw-ana-123")
@@ -1084,6 +1086,7 @@ func TestNotebooksMarimo(t *testing.T) {
 // the console serves none of /nb, the console's cookie is worth nothing on the notebook origin and
 // the notebook cookie dies with the console session.
 func TestNotebooksOrigin(t *testing.T) {
+	t.Parallel()
 	s := startNotebookConsole(t, "10m")
 	ana := s.login(t, "ana", "pw-ana-123")
 	if s.nb == "" || s.nb == s.web {

@@ -35,6 +35,7 @@ Hecho = los cinco pasos corren en `examples/demo/` como test e2e en CI.
     Base: **DuckDB 1.5.6**; la línea 2.0 de duckdb-go aún no carga `ducklake` (ADR 0002).
   - [x] Ídem con catálogo Postgres. Evidencia: `test/integration/catalog_postgres_test.go`.
   - [ ] Acelerar la suite de `cmd/duct` (~5 min local, ~8 min en CI de 2 núcleos): `t.Parallel()` en los e2e independientes, un binario compartido por paquete y mover los más pesados a `test/e2e`.
+    Avance (2026-12-22): `t.Parallel()` en los 5 tests de notebooks sin estado global (`TestNotebooksConsole`, `TestNotebooksIdle`, `TestNotebooksOrigin`, `TestNotebooksAuthorTrust`, `TestNotebooksSandboxWriteIsAttributed`), en `TestE2EBackupEncrypted` (extrayendo `TestBackupIdentityEnv` para `DUCT_BACKUP_IDENTITY`) y en los subtests `plain`/`age` de `TestE2ERestoreTables` y `TestE2EBackupEncryptedLake`; `test/e2e/demo_test.go` ahora reutiliza `ductBinary(t)`. Evidencia: `cmd/duct` con `-tags "duckdb_arrow ducttest" -short -parallel 4` bajó de 388,06 s a 245,57 s (fase serial: 142,6 s → 29,6 s; `TestE2EShare` corrió en 36,6 s en la corrida posterior). Falta: mover los e2e más pesados a `test/e2e` y los 6 tests seriales restantes que usan `t.Setenv`/`t.Chdir`.
 - [ ] Subir a DuckDB 2.0 cuando duckdb-go publique un tag con extensiones compatibles.
   - [x] DuckLake sobre RustFS con DuckDB bloqueado + STS por prefijo. Evidencia: ADR 0007
     (huecos: extensión sqlite y `CREATE SECRET` → filtro de sentencias obligatorio).
@@ -71,7 +72,7 @@ Hecho = los cinco pasos corren en `examples/demo/` como test e2e en CI.
 - [x] Grafo de dependencias con `json_serialize_sql` (ciclos, upstream, `--only`).
 - [x] `duct run`: refresco completo en orden, `FAIL UPDATE` conserva versión previa y salta
       downstream, `DROP ROW` filtra y cuenta; historial en `duct_pipeline_runs`. Evidencia:
-      `cmd/duct/run_test.go`. Mejora: hoy evalúa el SELECT dos veces (medir y escribir).
+      `cmd/duct/run_test.go`. (La evaluación única del SELECT ya está hecha en v0.1: `TestRefreshEvaluatesOnce`, PASS 1,98 s.)
 
 ## M4 — Serving y gobierno
 
@@ -235,7 +236,7 @@ Pendientes conocidos para v0.2:
       (`[audit] cli`), `occurred_at` normalizado + índices, redacción y `duct audit query`. Evidencia:
       `cmd/duct/audit_test.go`. Falta: columnas de tiempo reales en SQLite (límite de DuckDB), redacción
       con parser en vez de expresiones regulares.
-- [ ] Cuotas en el protocolo Postgres (usa su propia sesión DuckDB: hoy solo HTTP, MCP y web).
+- [x] Cuotas en el protocolo Postgres (verificado 2026-12-22). Evidencia: `cmd/duct/serve_quota_test.go` (`TestE2EServePGQuotas`, PASS 15,40 s; `max_rows` y `max_concurrent` con SQLSTATE `53400` y los mismos contadores que HTTP/MCP/web).
 - [x] Respaldo (2026-10-12, ADR 0013): cifrado con age (`--encrypt`/`--recipient`, `--identity`), lakes
       `ENCRYPTED` (claves por archivo y flag preservados), copia y subida multipart (> 5 GiB) y
       `duct restore --table`. Evidencia: `TestE2EBackupEncrypted`, `TestE2EBackupEncryptedLake`,

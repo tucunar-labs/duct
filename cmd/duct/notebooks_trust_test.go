@@ -24,6 +24,7 @@ var hashField = regexp.MustCompile(`name="hash" value="([0-9a-f]{64})"`)
 // (ADR 0006). An analyst edits, an admin opens: the kernel holds the analyst's token and the page says so; after
 // "Confiar en esta versión" it holds the admin's and the trust is audited; the analyst's next edit revokes it.
 func TestNotebooksAuthorTrust(t *testing.T) {
+	t.Parallel()
 	s := startNotebookConsole(t, "10m")
 	ana := s.login(t, "ana", "pw-ana-123")
 	bea := s.login(t, "bea", "pw-bea-123")
@@ -206,6 +207,7 @@ func TestNotebooksAuthorTrust(t *testing.T) {
 // An editor's code can write every notebook of the folder (the edit sandbox mounts it), not only the one open: the
 // change is attributed to the live editor, so an admin opening the other notebook gets the same rule.
 func TestNotebooksSandboxWriteIsAttributed(t *testing.T) {
+	t.Parallel()
 	s := startNotebookConsole(t, "10m")
 	ana := s.login(t, "ana", "pw-ana-123")
 	jefa := s.login(t, "jefa", "pw-jefa-123")
