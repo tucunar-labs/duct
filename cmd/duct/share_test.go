@@ -58,28 +58,43 @@ func deltaSharingPython(t *testing.T) string {
 	return py
 }
 
+// shareClientTimeout bounds each delta-sharing Python helper invocation so a
+// stalled client fails promptly instead of burning the package timeout.
+// Both scripts flush stdio and call os._exit because Py_Finalize can deadlock
+// with fsspec's background fsspecIO/PyArrow threads after all output is printed.
+const shareClientTimeout = 60 * time.Second
+
 const readShareScript = `
-import json, sys
+import json, os, sys
 import delta_sharing
 profile, table = sys.argv[1], sys.argv[2]
+code = 0
 try:
     df = delta_sharing.load_as_pandas(profile + "#" + table)
+    df = df.sort_values("id")
+    print(json.dumps({"rows": json.loads(df.to_json(orient="records", date_format="iso")),
+                      "version": delta_sharing.get_table_version(profile + "#" + table),
+                      "tables": [t.name for t in delta_sharing.SharingClient(profile).list_all_tables()]}))
 except Exception as e:
     print(type(e).__name__ + ": " + str(e), file=sys.stderr)
-    sys.exit(3)
-df = df.sort_values("id")
-print(json.dumps({"rows": json.loads(df.to_json(orient="records", date_format="iso")),
-                  "version": delta_sharing.get_table_version(profile + "#" + table),
-                  "tables": [t.name for t in delta_sharing.SharingClient(profile).list_all_tables()]}))
+    code = 3
+sys.stdout.flush()
+sys.stderr.flush()
+os._exit(code)
 `
 
 func readShare(t *testing.T, py, profile string) (rows []map[string]any, version int64, stderr string, code int) {
 	t.Helper()
-	cmd := exec.Command(py, "-c", readShareScript, profile, "ventas.gold.sales")
+	ctx, cancel := context.WithTimeout(context.Background(), shareClientTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, "-c", readShareScript, profile, "ventas.gold.sales")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, fmt.Sprintf("delta-sharing client timed out after %s: %v\n%s", shareClientTimeout, ctx.Err(), errb.String()), 124
+		}
 		code = 1
 		if ee, ok := err.(*exec.ExitError); ok {
 			code = ee.ExitCode()
@@ -340,7 +355,7 @@ func TestE2EShare(t *testing.T) {
 }
 
 const historyScript = `
-import json, sys, datetime
+import json, os, sys, datetime
 import delta_sharing
 profile = sys.argv[1]
 url = profile + "#ventas.gold.sales"
@@ -353,6 +368,7 @@ def rows(df, cols):
 def iso(ms):
     return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
+code = 0
 try:
     if mode == "changes":
         start = int(sys.argv[3])
@@ -372,15 +388,23 @@ try:
         print(json.dumps(iso(int(df["_commit_timestamp"].iloc[0]))))
 except Exception as e:
     print(type(e).__name__ + ": " + str(e), file=sys.stderr)
-    sys.exit(3)
+    code = 3
+sys.stdout.flush()
+sys.stderr.flush()
+os._exit(code)
 `
 
 func runHistory(t *testing.T, py, profile string, args ...string) ([]map[string]any, string, int) {
 	t.Helper()
-	cmd := exec.Command(py, append([]string{"-c", historyScript, profile}, args...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), shareClientTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, append([]string{"-c", historyScript, profile}, args...)...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Sprintf("delta-sharing history client timed out after %s: %v\n%s", shareClientTimeout, ctx.Err(), errb.String()), 124
+		}
 		code := 1
 		if ee, ok := err.(*exec.ExitError); ok {
 			code = ee.ExitCode()
