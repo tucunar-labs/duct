@@ -211,16 +211,7 @@ func startPostgres(t *testing.T) (port int) {
 func TestDemo(t *testing.T) {
 	root := repoRoot(t)
 	work := t.TempDir()
-	bin := filepath.Join(work, "duct")
-	{
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "go", "build", "-tags", "duckdb_arrow", "-o", bin, "./cmd/duct") //nolint:gosec // test
-		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("go build: %v\n%s", err, out)
-		}
-	}
+	bin := ductBinary(t)
 
 	demo := filepath.Join(work, "demo")
 	copyDir(t, filepath.Join(root, "examples", "demo"), demo)

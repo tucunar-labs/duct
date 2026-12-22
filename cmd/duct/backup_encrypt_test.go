@@ -48,6 +48,7 @@ func walkFiles(t *testing.T, dir string) []string {
 // the identity, rejects a wrong one and tampered ciphertext, and gives back the
 // same data, users and project files.
 func TestE2EBackupEncrypted(t *testing.T) {
+	t.Parallel()
 	root := governedProject(t)
 	mustDuct(t, "query", "--project", root, "CREATE TABLE main.big AS SELECT i AS id, 'row ' || i AS v FROM range(3000) r(i)")
 	writeFile(t, filepath.Join(root, "notes", "readme.txt"), "keep me, secretly")
@@ -121,8 +122,7 @@ func TestE2EBackupEncrypted(t *testing.T) {
 		t.Errorf("restore with the wrong identity: code=%d %q", code, errs)
 	}
 	target = filepath.Join(t.TempDir(), "restored2")
-	t.Setenv("DUCT_BACKUP_IDENTITY", idFile) // the environment works like --identity
-	rout := mustDuct(t, "restore", "--from", dest, "--force", target)
+	rout := mustDuct(t, "restore", "--from", dest, "--force", "--identity", idFile, target)
 	if !strings.Contains(rout, "verified: snapshot "+itoa(m.SnapshotID)) {
 		t.Fatalf("restore output: %s", rout)
 	}
@@ -147,7 +147,7 @@ func TestE2EBackupEncrypted(t *testing.T) {
 	if err := os.WriteFile(data, bad, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, errs, code := duct(t, "restore", "--from", bdir, "--force", filepath.Join(t.TempDir(), "bad")); code == 0 || !strings.Contains(errs, "restore") {
+	if _, errs, code := duct(t, "restore", "--from", bdir, "--force", "--identity", idFile, filepath.Join(t.TempDir(), "bad")); code == 0 || !strings.Contains(errs, "restore") {
 		t.Errorf("restore of tampered ciphertext: code=%d %q", code, errs)
 	}
 	if err := os.WriteFile(data, orig, 0o600); err != nil {
@@ -161,6 +161,21 @@ func TestE2EBackupEncrypted(t *testing.T) {
 	ids := backupIDs(t, dest)
 	if m2 := readManifest(t, filepath.Join(dest, ids[len(ids)-1])); !m2.Encrypted {
 		t.Errorf("--encrypt with [backup] recipients did not encrypt")
+	}
+}
+
+// TestBackupIdentityEnv checks that DUCT_BACKUP_IDENTITY works like --identity.
+// Kept separate from TestE2EBackupEncrypted so the heavy test runs in parallel.
+func TestBackupIdentityEnv(t *testing.T) {
+	root := newProject(t)
+	idFile, pub := ageKeys(t)
+	dest := filepath.Join(t.TempDir(), "backups")
+	mustDuct(t, "backup", "--project", root, "--to", dest, "--recipient", pub)
+	t.Setenv("DUCT_BACKUP_IDENTITY", idFile)
+	target := filepath.Join(t.TempDir(), "restored")
+	rout := mustDuct(t, "restore", "--from", dest, "--force", target)
+	if !strings.Contains(rout, "restore done") {
+		t.Fatalf("restore output: %s", rout)
 	}
 }
 
@@ -235,43 +250,46 @@ func TestE2EBackupEncryptedLake(t *testing.T) {
 
 	idFile, pub := ageKeys(t)
 	for _, mode := range []string{"plain", "age"} {
-		dest := filepath.Join(t.TempDir(), "backups")
-		args := []string{"backup", "--project", root, "--to", dest}
-		if mode == "age" {
-			args = append(args, "--recipient", pub)
-		}
-		out := mustDuct(t, args...)
-		if mode == "plain" && !strings.Contains(out, "warning: this lake is ENCRYPTED") {
-			t.Errorf("no warning for an encrypted lake backed up in plain: %s", out)
-		}
-		bdir := filepath.Join(dest, backupIDs(t, dest)[0])
-		if m := readManifest(t, bdir); !m.LakeEncrypted {
-			t.Errorf("%s: manifest does not record the encrypted lake", mode)
-		}
-		target := filepath.Join(t.TempDir(), "restored")
-		rargs := []string{"restore", "--from", dest, "--force", target}
-		if mode == "age" {
-			rargs = append(rargs, "--identity", idFile)
-		}
-		if rout := mustDuct(t, rargs...); !strings.Contains(rout, "verified") {
-			t.Fatalf("%s: restore output: %s", mode, rout)
-		}
-		if got := queryCSV(t, target, "SELECT count(*) AS n, sum(id) AS s FROM main.vault"); got != want {
-			t.Errorf("%s: vault after restore = %q, want %q", mode, got, want)
-		}
-		if got := queryCSV(t, target, "SELECT count(*) AS n FROM __ducklake_metadata_lake.main.ducklake_data_file WHERE encryption_key IS NOT NULL AND encryption_key <> ''"); got != keys {
-			t.Errorf("%s: file keys after restore = %q, want %q", mode, got, keys)
-		}
-		if got := queryCSV(t, target, "SELECT value AS v FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'encrypted'"); got != "v\ntrue" {
-			t.Errorf("%s: restored lake encrypted flag = %q", mode, got)
-		}
-		// Writes after the restore are encrypted too.
-		mustDuct(t, "query", "--project", target, "INSERT INTO main.vault SELECT i + 5000, 'late-secret-' || i FROM range(1500) r(i)")
-		for _, f := range walkFiles(t, filepath.Join(target, "lake")) {
-			if b, _ := os.ReadFile(filepath.Join(target, "lake", filepath.FromSlash(f))); strings.Contains(string(b), "late-secret-") {
-				t.Errorf("%s: %s written plaintext after the restore", mode, f)
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			dest := filepath.Join(t.TempDir(), "backups")
+			args := []string{"backup", "--project", root, "--to", dest}
+			if mode == "age" {
+				args = append(args, "--recipient", pub)
 			}
-		}
+			out := mustDuct(t, args...)
+			if mode == "plain" && !strings.Contains(out, "warning: this lake is ENCRYPTED") {
+				t.Errorf("no warning for an encrypted lake backed up in plain: %s", out)
+			}
+			bdir := filepath.Join(dest, backupIDs(t, dest)[0])
+			if m := readManifest(t, bdir); !m.LakeEncrypted {
+				t.Errorf("%s: manifest does not record the encrypted lake", mode)
+			}
+			target := filepath.Join(t.TempDir(), "restored")
+			rargs := []string{"restore", "--from", dest, "--force", target}
+			if mode == "age" {
+				rargs = append(rargs, "--identity", idFile)
+			}
+			if rout := mustDuct(t, rargs...); !strings.Contains(rout, "verified") {
+				t.Fatalf("%s: restore output: %s", mode, rout)
+			}
+			if got := queryCSV(t, target, "SELECT count(*) AS n, sum(id) AS s FROM main.vault"); got != want {
+				t.Errorf("%s: vault after restore = %q, want %q", mode, got, want)
+			}
+			if got := queryCSV(t, target, "SELECT count(*) AS n FROM __ducklake_metadata_lake.main.ducklake_data_file WHERE encryption_key IS NOT NULL AND encryption_key <> ''"); got != keys {
+				t.Errorf("%s: file keys after restore = %q, want %q", mode, got, keys)
+			}
+			if got := queryCSV(t, target, "SELECT value AS v FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'encrypted'"); got != "v\ntrue" {
+				t.Errorf("%s: restored lake encrypted flag = %q", mode, got)
+			}
+			// Writes after the restore are encrypted too.
+			mustDuct(t, "query", "--project", target, "INSERT INTO main.vault SELECT i + 5000, 'late-secret-' || i FROM range(1500) r(i)")
+			for _, f := range walkFiles(t, filepath.Join(target, "lake")) {
+				if b, _ := os.ReadFile(filepath.Join(target, "lake", filepath.FromSlash(f))); strings.Contains(string(b), "late-secret-") {
+					t.Errorf("%s: %s written plaintext after the restore", mode, f)
+				}
+			}
+		})
 	}
 }
 
@@ -294,6 +312,7 @@ func TestE2ERestoreTables(t *testing.T) {
 
 	for _, mode := range []string{"plain", "age"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			dest := filepath.Join(t.TempDir(), "backups")
 			bargs := []string{"backup", "--project", root, "--to", dest}
 			rflags := []string{}
